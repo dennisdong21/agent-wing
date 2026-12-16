@@ -3062,8 +3062,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.historyWindowController.showWindow()
         }
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.autosaveName = "com.agentwing.app.statusitem"
+        // Place new installs on the right side of the menu bar (near Wi-Fi/Clock, away from MacBook Pro notch overflow).
+        // Respects user's own ⌘-drag position once moved.
+        let posKey = "NSStatusItem Preferred Position Item-0"
+        if UserDefaults.standard.object(forKey: posKey) == nil {
+            UserDefaults.standard.set(90.0, forKey: posKey)
+        }
+        statusItem = NSStatusBar.system.statusItem(withLength: 22.0)
         statusItem.isVisible = true
         updateStatusBarUI()
 
