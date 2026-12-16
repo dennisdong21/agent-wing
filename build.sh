@@ -28,7 +28,6 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>${MACOS_MIN}</string>
-  <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSScreenCaptureUsageDescription</key><string>Agent Wing uses Screen Recording to render the crisp 2x Retina live preview of your AI Agent virtual display.</string>
   <key>NSAppleEventsUsageDescription</key><string>Agent Wing uses Automation to manage one dedicated Standby Chrome window on the virtual display without touching your main-screen browser.</string>

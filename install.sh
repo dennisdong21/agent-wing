@@ -38,7 +38,10 @@ cat > "$PLIST" <<EOF
 EOF
 
 launchctl bootout "gui/$(id -u)/com.agentwing.app" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+sleep 0.6
+if ! launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
+  launchctl kickstart -k "gui/$(id -u)/com.agentwing.app" 2>/dev/null || open -a "$APP"
+fi
 sleep 1.2
 
 if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then

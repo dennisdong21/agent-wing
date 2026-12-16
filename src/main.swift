@@ -2432,6 +2432,8 @@ struct SettingsSnapshot {
     let excludeFromCapture: Bool
     let autoParkEnabled: Bool
     let autoReturnEnabled: Bool
+    let showDockIcon: Bool
+    let stageActive: Bool
     let port: UInt16
 }
 
@@ -2445,6 +2447,7 @@ final class SettingsWindowController: NSObject {
     private var hideShareCheck: NSButton?
     private var autoParkCheck: NSButton?
     private var autoReturnCheck: NSButton?
+    private var dockIconCheck: NSButton?
 
     var snapshotProvider: (() -> SettingsSnapshot)?
     var onLanguageChanged: ((AppLanguage) -> Void)?
@@ -2454,6 +2457,10 @@ final class SettingsWindowController: NSObject {
     var onExcludeCaptureChanged: ((Bool) -> Void)?
     var onAutoParkChanged: ((Bool) -> Void)?
     var onAutoReturnChanged: ((Bool) -> Void)?
+    var onShowDockIconChanged: ((Bool) -> Void)?
+    var onOpenPreview: (() -> Void)?
+    var onToggleStage: (() -> Void)?
+    var onOpenHistory: (() -> Void)?
 
     func showWindow() {
         if window == nil {
@@ -2501,6 +2508,7 @@ final class SettingsWindowController: NSObject {
         hideShareCheck?.state = snap.excludeFromCapture ? .on : .off
         autoParkCheck?.state = snap.autoParkEnabled ? .on : .off
         autoReturnCheck?.state = snap.autoReturnEnabled ? .on : .off
+        dockIconCheck?.state = snap.showDockIcon ? .on : .off
     }
 
     private func makeSectionTitle(_ text: String) -> NSTextField {
@@ -2527,11 +2535,13 @@ final class SettingsWindowController: NSObject {
             excludeFromCapture: false,
             autoParkEnabled: true,
             autoReturnEnabled: false,
+            showDockIcon: true,
+            stageActive: false,
             port: 18765
         )
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 496, height: 536),
+            contentRect: NSRect(x: 0, y: 0, width: 496, height: 604),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -2560,6 +2570,21 @@ final class SettingsWindowController: NSObject {
         verLabel.translatesAutoresizingMaskIntoConstraints = false
         verLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         verLabel.textColor = .secondaryLabelColor
+
+        let previewQuickBtn = NSButton(title: L("Virtual Display", "打开副屏画面"), target: self, action: #selector(onQuickPreview))
+        previewQuickBtn.translatesAutoresizingMaskIntoConstraints = false
+        previewQuickBtn.bezelStyle = .rounded
+        previewQuickBtn.controlSize = .small
+
+        let stageQuickBtn = NSButton(title: snap.stageActive ? L("Turn Off Display", "关闭副屏") : L("Enable Display", "开启副屏"), target: self, action: #selector(onQuickToggleStage))
+        stageQuickBtn.translatesAutoresizingMaskIntoConstraints = false
+        stageQuickBtn.bezelStyle = .rounded
+        stageQuickBtn.controlSize = .small
+
+        let histQuickBtn = NSButton(title: L("Activity Log", "操作记录"), target: self, action: #selector(onQuickHistory))
+        histQuickBtn.translatesAutoresizingMaskIntoConstraints = false
+        histQuickBtn.bezelStyle = .rounded
+        histQuickBtn.controlSize = .small
 
         let div1 = makeDivider()
 
@@ -2654,6 +2679,15 @@ final class SettingsWindowController: NSObject {
         cbReturn.state = snap.autoReturnEnabled ? .on : .off
         self.autoReturnCheck = cbReturn
 
+        let cbDock = NSButton(
+            checkboxWithTitle: L("Show icon in Dock", "在程序坞（Dock）显示图标"),
+            target: self,
+            action: #selector(onToggleShowDock(_:))
+        )
+        cbDock.translatesAutoresizingMaskIntoConstraints = false
+        cbDock.state = snap.showDockIcon ? .on : .off
+        self.dockIconCheck = cbDock
+
         let div4 = makeDivider()
 
         let permSec = makeSectionTitle(L("Permissions", "系统权限"))
@@ -2689,10 +2723,10 @@ final class SettingsWindowController: NSObject {
         closeBtn.keyEquivalent = "\u{1b}"
 
         for v in [
-            iconView, brandLabel, verLabel, div1,
+            iconView, brandLabel, verLabel, previewQuickBtn, stageQuickBtn, histQuickBtn, div1,
             langSec, seg, langDesc, div2,
             hudSec, opLabel, opVal, opSlider, cbAll, cbMute, cbHideShare, div3,
-            vdSec, cbPark, cbReturn, div4,
+            vdSec, cbPark, cbReturn, cbDock, div4,
             permSec, permStatus, axBtn, scBtn, apiFooter, closeBtn,
         ] {
             root.addSubview(v)
@@ -2710,7 +2744,16 @@ final class SettingsWindowController: NSObject {
             verLabel.topAnchor.constraint(equalTo: brandLabel.bottomAnchor, constant: 3),
             verLabel.leadingAnchor.constraint(equalTo: brandLabel.leadingAnchor),
 
-            div1.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 14),
+            previewQuickBtn.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 12),
+            previewQuickBtn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            stageQuickBtn.centerYAnchor.constraint(equalTo: previewQuickBtn.centerYAnchor),
+            stageQuickBtn.leadingAnchor.constraint(equalTo: previewQuickBtn.trailingAnchor, constant: 8),
+
+            histQuickBtn.centerYAnchor.constraint(equalTo: previewQuickBtn.centerYAnchor),
+            histQuickBtn.leadingAnchor.constraint(equalTo: stageQuickBtn.trailingAnchor, constant: 8),
+
+            div1.topAnchor.constraint(equalTo: previewQuickBtn.bottomAnchor, constant: 12),
             div1.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             div1.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
 
@@ -2763,7 +2806,10 @@ final class SettingsWindowController: NSObject {
             cbReturn.topAnchor.constraint(equalTo: cbPark.bottomAnchor, constant: 8),
             cbReturn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
 
-            div4.topAnchor.constraint(equalTo: cbReturn.bottomAnchor, constant: 12),
+            cbDock.topAnchor.constraint(equalTo: cbReturn.bottomAnchor, constant: 8),
+            cbDock.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            div4.topAnchor.constraint(equalTo: cbDock.bottomAnchor, constant: 12),
             div4.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             div4.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
 
@@ -2826,6 +2872,14 @@ final class SettingsWindowController: NSObject {
         onAutoReturnChanged?(sender.state == .on)
     }
 
+    @objc private func onToggleShowDock(_ sender: NSButton) {
+        onShowDockIconChanged?(sender.state == .on)
+    }
+
+    @objc private func onQuickPreview() { onOpenPreview?() }
+    @objc private func onQuickToggleStage() { onToggleStage?() }
+    @objc private func onQuickHistory() { onOpenHistory?() }
+
     @objc private func openAXSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
@@ -2862,6 +2916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingReturns: [String: Double] = [:]         // appName -> returnAt
     private var autoParkEnabled: Bool = true
     private var autoReturnEnabled: Bool = false
+    private var showDockIcon: Bool = true
     private var muted: Bool = false
     private var popupAllModes: Bool = true
     private var excludeFromCapture: Bool = false
@@ -2883,7 +2938,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        if UserDefaults.standard.object(forKey: "showDockIcon") != nil {
+            showDockIcon = UserDefaults.standard.bool(forKey: "showDockIcon")
+        } else {
+            showDockIcon = true
+        }
+        NSApp.setActivationPolicy(showDockIcon ? .regular : .accessory)
+        installMainMenu()
 
         historyStore = HistoryStore()
         historyWindowController = HistoryWindowController(store: historyStore)
@@ -2910,7 +2971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         settingsWindowController.snapshotProvider = { [weak self] in
             guard let self = self else {
-                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, port: 18765)
+                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showDockIcon: true, stageActive: false, port: 18765)
             }
             self.stateLock.lock()
             let snap = SettingsSnapshot(
@@ -2921,6 +2982,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 excludeFromCapture: self.excludeFromCapture,
                 autoParkEnabled: self.autoParkEnabled,
                 autoReturnEnabled: self.autoReturnEnabled,
+                showDockIcon: self.showDockIcon,
+                stageActive: self.windowManager.isStageActive,
                 port: self.listenPort
             )
             self.stateLock.unlock()
@@ -2964,8 +3027,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.stateLock.unlock()
             UserDefaults.standard.set(on, forKey: "autoReturnEnabled")
         }
+        settingsWindowController.onShowDockIconChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock(); self.showDockIcon = on; self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "showDockIcon")
+            DispatchQueue.main.async {
+                NSApp.setActivationPolicy(on ? .regular : .accessory)
+                if on { NSApp.activate(ignoringOtherApps: true) }
+            }
+        }
+        settingsWindowController.onOpenPreview = { [weak self] in
+            self?.previewController.openPreview()
+        }
+        settingsWindowController.onToggleStage = { [weak self] in
+            self?.toggleBackstage()
+        }
+        settingsWindowController.onOpenHistory = { [weak self] in
+            self?.historyWindowController.showWindow()
+        }
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.autosaveName = "com.agentwing.app.statusitem"
+        statusItem.isVisible = true
         updateStatusBarUI()
 
         let menu = NSMenu()
@@ -3003,6 +3086,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         _ = vdisplayManager?.remove()
         httpServer?.stop()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            settingsWindowController.showWindow()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let m = NSMenu()
+        let prev = NSMenuItem(
+            title: previewController.isVisible ? L("Close Virtual Display View", "关闭副屏画面") : L("Open Virtual Display View…", "打开副屏画面…"),
+            action: #selector(toggleVDisplayPreview),
+            keyEquivalent: ""
+        )
+        prev.target = self
+        m.addItem(prev)
+
+        let stage = NSMenuItem(
+            title: windowManager.isStageActive ? L("Turn Off Virtual Display", "关闭虚拟副屏") : L("Enable Virtual Display", "开启虚拟副屏"),
+            action: #selector(toggleBackstage),
+            keyEquivalent: ""
+        )
+        stage.target = self
+        m.addItem(stage)
+
+        let hist = NSMenuItem(title: L("Activity Log…", "操作记录…"), action: #selector(openHistoryWindow), keyEquivalent: "")
+        hist.target = self
+        m.addItem(hist)
+
+        let set = NSMenuItem(title: L("Settings…", "设置…"), action: #selector(openSettingsWindow), keyEquivalent: "")
+        set.target = self
+        m.addItem(set)
+        return m
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: appBrandName)
+        let setMi = NSMenuItem(title: L("Settings…", "设置…"), action: #selector(openSettingsWindow), keyEquivalent: ",")
+        setMi.target = self
+        appMenu.addItem(setMi)
+        let prevMi = NSMenuItem(title: L("Virtual Display View", "副屏画面"), action: #selector(toggleVDisplayPreview), keyEquivalent: "p")
+        prevMi.target = self
+        appMenu.addItem(prevMi)
+        let histMi = NSMenuItem(title: L("Activity Log", "操作记录"), action: #selector(openHistoryWindow), keyEquivalent: "h")
+        histMi.target = self
+        appMenu.addItem(histMi)
+        appMenu.addItem(NSMenuItem.separator())
+        let quitMi = NSMenuItem(title: L("Quit Agent Wing", "退出代理之翼"), action: #selector(quitApp), keyEquivalent: "q")
+        quitMi.target = self
+        appMenu.addItem(quitMi)
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+        NSApp.mainMenu = mainMenu
     }
 
     private func pruneExpiredLocked() -> [TaskLease] {
@@ -3165,6 +3307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         LocalizationManager.shared.setLanguage(lang)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.installMainMenu()
             self.updateStatusBarUI()
             self.settingsWindowController.rebuildForLanguageChange()
             self.historyWindowController.rebuildForLanguageChange()
