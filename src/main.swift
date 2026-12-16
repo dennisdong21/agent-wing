@@ -1523,7 +1523,9 @@ class HUDWindowController: NSObject {
 
         let x: CGFloat
         let y: CGFloat
-        if let anchor = anchorFrame, anchor.width > 0 {
+        // On macOS 26+, hidden/suppressed NSStatusItems can report off-screen coordinates near y=0;
+        // only anchor under the menu bar button when it actually sits inside the top menu bar strip.
+        if let anchor = anchorFrame, anchor.width > 0, anchor.minY >= visible.maxY - 60 {
             let preferredX = anchor.minX - 6
             let minX = visible.minX + 10
             let maxX = visible.maxX - panelWidth - 10
@@ -2712,6 +2714,11 @@ final class SettingsWindowController: NSObject {
         scBtn.bezelStyle = .rounded
         scBtn.controlSize = .small
 
+        let mbBtn = NSButton(title: L("Menu Bar…", "菜单栏显示…"), target: self, action: #selector(openMenuBarSettings))
+        mbBtn.translatesAutoresizingMaskIntoConstraints = false
+        mbBtn.bezelStyle = .rounded
+        mbBtn.controlSize = .small
+
         let apiFooter = NSTextField(labelWithString: "127.0.0.1:\(snap.port)")
         apiFooter.translatesAutoresizingMaskIntoConstraints = false
         apiFooter.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -2727,7 +2734,7 @@ final class SettingsWindowController: NSObject {
             langSec, seg, langDesc, div2,
             hudSec, opLabel, opVal, opSlider, cbAll, cbMute, cbHideShare, div3,
             vdSec, cbPark, cbReturn, cbDock, div4,
-            permSec, permStatus, axBtn, scBtn, apiFooter, closeBtn,
+            permSec, permStatus, axBtn, scBtn, mbBtn, apiFooter, closeBtn,
         ] {
             root.addSubview(v)
         }
@@ -2825,6 +2832,9 @@ final class SettingsWindowController: NSObject {
             scBtn.centerYAnchor.constraint(equalTo: axBtn.centerYAnchor),
             scBtn.leadingAnchor.constraint(equalTo: axBtn.trailingAnchor, constant: 8),
 
+            mbBtn.centerYAnchor.constraint(equalTo: axBtn.centerYAnchor),
+            mbBtn.leadingAnchor.constraint(equalTo: scBtn.trailingAnchor, constant: 8),
+
             apiFooter.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
             apiFooter.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
 
@@ -2888,6 +2898,12 @@ final class SettingsWindowController: NSObject {
 
     @objc private func openSCSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openMenuBarSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
     }
