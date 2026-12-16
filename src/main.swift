@@ -7,19 +7,68 @@ import CoreMedia
 import CoreVideo
 import Darwin
 
-// MARK: - Localization Helper (Auto EN / ZH with AGENT_WING_LANG override)
+// MARK: - Dynamic Localization Manager (Auto / English "Agent Wing" / 简体中文 "代理之翼")
 
-private let isZHLocale: Bool = {
-    if let forced = ProcessInfo.processInfo.environment["AGENT_WING_LANG"]?.lowercased() {
-        if forced.hasPrefix("zh") { return true }
-        if forced.hasPrefix("en") { return false }
+enum AppLanguage: String {
+    case auto = "auto"
+    case en = "en"
+    case zh = "zh"
+}
+
+final class LocalizationManager {
+    static let shared = LocalizationManager()
+    private let lock = NSLock()
+    private var _language: AppLanguage
+
+    private init() {
+        if let forced = ProcessInfo.processInfo.environment["AGENT_WING_LANG"]?.lowercased() {
+            if forced.hasPrefix("zh") {
+                _language = .zh
+                return
+            } else if forced.hasPrefix("en") {
+                _language = .en
+                return
+            }
+        }
+        if let saved = UserDefaults.standard.string(forKey: "appLanguage"),
+           let parsed = AppLanguage(rawValue: saved) {
+            _language = parsed
+        } else {
+            _language = .auto
+        }
     }
-    return (Locale.preferredLanguages.first ?? "en").lowercased().hasPrefix("zh")
-}()
+
+    var language: AppLanguage {
+        lock.lock()
+        let v = _language
+        lock.unlock()
+        return v
+    }
+
+    func setLanguage(_ lang: AppLanguage) {
+        lock.lock()
+        _language = lang
+        lock.unlock()
+        UserDefaults.standard.set(lang.rawValue, forKey: "appLanguage")
+    }
+
+    var isZH: Bool {
+        switch language {
+        case .zh: return true
+        case .en: return false
+        case .auto: return (Locale.preferredLanguages.first ?? "en").lowercased().hasPrefix("zh")
+        }
+    }
+}
 
 @inline(__always)
 private func L(_ en: String, _ zh: String) -> String {
-    return isZHLocale ? zh : en
+    return LocalizationManager.shared.isZH ? zh : en
+}
+
+@inline(__always)
+private var appBrandName: String {
+    return L("Agent Wing", "代理之翼")
 }
 
 // MARK: - Native 2x HiDPI Virtual Display Manager
@@ -663,9 +712,9 @@ enum LeaseMode: String, Codable {
 
     var displayLabel: String {
         switch self {
-        case .foreground: return L("Main Screen", "主屏操控")
-        case .vdisplay: return L("Virtual Wing", "虚拟副屏")
-        case .background: return L("Background", "后台静默")
+        case .foreground: return L("Main", "主屏")
+        case .vdisplay: return L("Wing", "副屏")
+        case .background: return L("Background", "后台")
         }
     }
 }
@@ -899,20 +948,32 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         reloadData()
     }
 
+    func rebuildForLanguageChange() {
+        let wasVisible = window?.isVisible ?? false
+        window?.orderOut(nil)
+        window = nil
+        tableView = nil
+        summaryLabel = nil
+        detailTextView = nil
+        if wasVisible {
+            showWindow()
+        }
+    }
+
     private func reloadData() {
         let prevSelected = tableView?.selectedRow ?? -1
         rows = store.list(limit: 300)
         tableView?.reloadData()
         summaryLabel?.stringValue = L(
-            "\(rows.count) recorded actions (select any row to inspect full command origin)",
-            "共记录 \(rows.count) 条操控历史（点选任意行查看完整命令来源）"
+            "\(rows.count) items",
+            "共 \(rows.count) 条"
         )
         if !rows.isEmpty {
             let idx = (prevSelected >= 0 && prevSelected < rows.count) ? prevSelected : 0
             tableView?.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
             updateDetailInspector(for: rows[idx])
         } else {
-            detailTextView?.string = L("No agent activity recorded yet.", "暂无 Agent 操控历史记录。")
+            detailTextView?.string = L("No activity yet.", "暂无操作记录。")
         }
     }
 
@@ -921,26 +982,26 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         let startStr = fullDateFormatter.string(from: Date(timeIntervalSince1970: entry.startedAt))
         let endStr = fullDateFormatter.string(from: Date(timeIntervalSince1970: entry.endedAt))
         let stepInfo = (entry.step != nil && entry.totalSteps != nil)
-            ? L(" (Step \(entry.step!)/\(entry.totalSteps!))", "（进度 \(entry.step!)/\(entry.totalSteps!)）")
+            ? L(" (\(entry.step!)/\(entry.totalSteps!))", "（\(entry.step!)/\(entry.totalSteps!)）")
             : ""
         let estInfo = entry.estSec > 0
-            ? L(" / est. \(Int(round(entry.estSec)))s", " / 预计约 \(Int(round(entry.estSec))) 秒")
+            ? L(" / ~\(Int(round(entry.estSec)))s", " / 预计 \(Int(round(entry.estSec)))s")
             : ""
         let statusInfo = entry.status == "expired"
-            ? L(" [auto-expired]", " [超时自动清理]")
+            ? L(" [expired]", " [超时]")
             : ""
         let text = L(
             """
-            Target App: \(entry.resolvedApp)    |    Mode: \(modeEnum.displayLabel)\(statusInfo)
-            Origin:     \(entry.resolvedOrigin)
-            Action:     \(entry.title)\(stepInfo)\(entry.detail.isEmpty ? "" : " · " + entry.detail)
-            Timeline:   \(startStr) → \(endStr) (\(String(format: "%.1f", entry.elapsedSec))s\(estInfo))
+            App:     \(entry.resolvedApp)   |   Mode: \(modeEnum.displayLabel)\(statusInfo)
+            Source:  \(entry.resolvedOrigin)
+            Task:    \(entry.title)\(stepInfo)\(entry.detail.isEmpty ? "" : " · " + entry.detail)
+            Time:    \(startStr) → \(endStr) (\(String(format: "%.1f", entry.elapsedSec))s\(estInfo))
             """,
             """
-            控制 App：\(entry.resolvedApp)    |    模式：\(modeEnum.displayLabel)\(statusInfo)
-            命令来源：\(entry.resolvedOrigin)
-            执行动作：\(entry.title)\(stepInfo)\(entry.detail.isEmpty ? "" : " · " + entry.detail)
-            时间耗时：\(startStr) → \(endStr)（实耗 \(String(format: "%.1f", entry.elapsedSec)) 秒\(estInfo)）
+            应用：\(entry.resolvedApp)   |   位置：\(modeEnum.displayLabel)\(statusInfo)
+            来源：\(entry.resolvedOrigin)
+            任务：\(entry.title)\(stepInfo)\(entry.detail.isEmpty ? "" : " · " + entry.detail)
+            时间：\(startStr) → \(endStr)（用时 \(String(format: "%.1f", entry.elapsedSec))s\(estInfo)）
             """
         )
         detailTextView?.string = text
@@ -953,7 +1014,7 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
             backing: .buffered,
             defer: false
         )
-        w.title = L("Agent Wing — Activity History & Origin Inspector", "Agent Wing 代理之翼 · 操控历史与来源追踪")
+        w.title = L("Agent Wing — Activity Log", "代理之翼 · 操作记录")
         w.center()
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 700, height: 400)
@@ -976,11 +1037,11 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
 
         let cols: [(String, String, CGFloat, CGFloat)] = [
             ("time", L("Time", "时间"), 112, 96),
-            ("app", L("Target App", "控制 App"), 122, 88),
-            ("mode", L("Mode", "模式"), 92, 76),
-            ("duration", L("Duration", "耗时 / 预计"), 102, 84),
-            ("task", L("Task & Action", "具体任务与动作"), 230, 150),
-            ("origin", L("Origin", "命令来源"), 190, 130),
+            ("app", L("App", "应用"), 122, 88),
+            ("mode", L("Mode", "位置"), 84, 72),
+            ("duration", L("Duration", "耗时"), 102, 84),
+            ("task", L("Task", "任务"), 238, 150),
+            ("origin", L("Source", "来源"), 190, 130),
         ]
         for (id, title, width, minW) in cols {
             let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
@@ -991,7 +1052,7 @@ final class HistoryWindowController: NSObject, NSTableViewDataSource, NSTableVie
         }
         scroll.documentView = tv
 
-        let detailTitle = NSTextField(labelWithString: L("Selected Action Details (Full Origin)", "选中记录详情（完整命令来源）"))
+        let detailTitle = NSTextField(labelWithString: L("Details", "详情"))
         detailTitle.translatesAutoresizingMaskIntoConstraints = false
         detailTitle.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         detailTitle.textColor = .secondaryLabelColor
@@ -1416,15 +1477,15 @@ class HUDWindowController: NSObject {
         progressFill.layer?.backgroundColor = accent.cgColor
 
         let pct = Int(round(currentOpacity * 100))
-        badgeLabel.stringValue = L("Glass Preview · Click-Through Enabled", "毛玻璃预览 · 支持鼠标穿透点击")
+        badgeLabel.stringValue = L("Opacity Preview", "透明度预览")
         timerLabel.stringValue = "\(pct)%"
         timerLabel.textColor = .white
-        titleLabel.stringValue = L("Frosted Glass Opacity: \(pct)%", "Apple 毛玻璃透明度：\(pct)%")
+        titleLabel.stringValue = L("HUD Opacity: \(pct)%", "浮窗透明度：\(pct)%")
         detailLabel.stringValue = L(
-            "Clicks pass right through to your apps underneath.",
-            "鼠标可直接穿透点背后窗口，绝不遮挡操作。"
+            "Clicks pass through to windows underneath.",
+            "鼠标可直接点穿背后窗口。"
         )
-        durationLabel.stringValue = L("Drag slider to preview · auto-hides on release", "拖动菜单栏滑块实时预览，松手后自动隐藏")
+        durationLabel.stringValue = L("Auto-hides after adjustment", "松手后自动隐藏")
         extraLabel.stringValue = ""
         progressFillWidthConstraint.constant = max(14, (panelWidth - 30.5) * CGFloat(currentOpacity))
         applyGlassAppearance()
@@ -1505,25 +1566,25 @@ class HUDWindowController: NSObject {
         badgeLabel.textColor = accent
         progressFill.layer?.backgroundColor = accent.cgColor
 
-        let appLabel = primary.targetApp.isEmpty ? L("Desktop", "目标应用") : primary.targetApp
-        badgeLabel.stringValue = L("\(modeText) · App: \(appLabel)", "\(modeText) · 控制 App：\(appLabel)")
+        let appLabel = primary.targetApp.isEmpty ? L("Desktop", "桌面") : primary.targetApp
+        badgeLabel.stringValue = "\(modeText) · \(appLabel)"
 
         if primary.estSec > 0 {
             if primary.remainingSec >= 0 {
                 timerLabel.stringValue = L(
                     "\(Int(ceil(primary.remainingSec)))s left",
-                    "还剩 \(Int(ceil(primary.remainingSec)))s"
+                    "剩 \(Int(ceil(primary.remainingSec)))s"
                 )
                 timerLabel.textColor = NSColor.white
             } else {
                 timerLabel.stringValue = L(
-                    "+\(Int(ceil(-primary.remainingSec)))s over",
+                    "+\(Int(ceil(-primary.remainingSec)))s",
                     "超时 +\(Int(ceil(-primary.remainingSec)))s"
                 )
                 timerLabel.textColor = NSColor(srgbRed: 0.86, green: 0.42, blue: 1.0, alpha: 1.0)
             }
         } else {
-            timerLabel.stringValue = L("\(Int(primary.elapsedSec))s", "已用 \(Int(primary.elapsedSec))s")
+            timerLabel.stringValue = "\(Int(primary.elapsedSec))s"
             timerLabel.textColor = NSColor.white
         }
 
@@ -1536,32 +1597,31 @@ class HUDWindowController: NSObject {
         if !primary.detail.isEmpty {
             stepParts.append(primary.detail)
         } else if primary.mode == .vdisplay {
-            stepParts.append(L("Running on isolated virtual wing · main screen untouched", "运行在独立虚拟副屏，不抢主屏鼠标与焦点"))
+            stepParts.append(L("Running on virtual display", "在副屏运行中"))
         } else if primary.mode == .background {
-            stepParts.append(L("Running silently in background", "后台静默执行，不干扰主屏工作"))
+            stepParts.append(L("Running in background", "在后台运行中"))
         } else {
-            stepParts.append(L("Operating \(appLabel) on main display", "正在主屏操作 \(appLabel)，请稍候片刻"))
+            stepParts.append(L("Working in \(appLabel)", "正在操作 \(appLabel)"))
         }
-        detailLabel.stringValue = L("Active: ", "正在进行：") + stepParts.joined(separator: " · ")
+        detailLabel.stringValue = stepParts.joined(separator: " · ")
 
         if primary.estSec > 0 {
             let estInt = Int(round(primary.estSec))
             let elapInt = Int(primary.elapsedSec)
             if primary.remainingSec >= 0 {
-                let remInt = Int(ceil(primary.remainingSec))
                 durationLabel.stringValue = L(
-                    "Est. \(estInt)s (elapsed \(elapInt)s · ~\(remInt)s left)",
-                    "预计需要：约 \(estInt) 秒（已用 \(elapInt)s，剩余约 \(remInt)s）"
+                    "~\(estInt)s · \(elapInt)s elapsed",
+                    "约 \(estInt)s · 已用 \(elapInt)s"
                 )
             } else {
                 let overInt = Int(ceil(-primary.remainingSec))
                 durationLabel.stringValue = L(
-                    "Est. \(estInt)s (elapsed \(elapInt)s · +\(overInt)s over)",
-                    "预计需要：约 \(estInt) 秒（已用 \(elapInt)s，超出 +\(overInt)s）"
+                    "~\(estInt)s · \(elapInt)s elapsed (+\(overInt)s)",
+                    "约 \(estInt)s · 已用 \(elapInt)s（超出 +\(overInt)s）"
                 )
             }
         } else {
-            durationLabel.stringValue = L("Elapsed: \(Int(primary.elapsedSec))s", "已运行：\(Int(primary.elapsedSec)) 秒")
+            durationLabel.stringValue = L("\(Int(primary.elapsedSec))s elapsed", "已用 \(Int(primary.elapsedSec))s")
         }
 
         extraLabel.stringValue = visibleLeases.count > 1 ? L("+\(visibleLeases.count - 1) more", "+\(visibleLeases.count - 1) 项") : ""
@@ -1900,6 +1960,24 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
         previousApp = nil
     }
 
+    func rebuildForLanguageChange() {
+        let wasVisible = isVisible
+        if wasVisible {
+            stopStream()
+        }
+        window?.orderOut(nil)
+        window = nil
+        canvasView = nil
+        statusLabel = nil
+        permOverlay = nil
+        permMessageLabel = nil
+        pinBtn = nil
+        interactBtn = nil
+        if wasVisible {
+            openPreview()
+        }
+    }
+
     private func ensureWindow() {
         if window != nil { return }
         let mainVis = primaryPhysicalScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1352, height: 840)
@@ -1912,7 +1990,7 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
             backing: .buffered,
             defer: false
         )
-        win.title = L("Agent Wing — Live Virtual Display (Esc to return)", "Agent Wing 虚拟副屏实时预览（按 Esc 返回主屏）")
+        win.title = L("Agent Wing — Virtual Display", "代理之翼 · 副屏画面")
         win.minSize = NSSize(width: 500, height: 340)
         win.isReleasedWhenClosed = false
         win.collectionBehavior = [.moveToActiveSpace]
@@ -1927,37 +2005,37 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
         toolbar.wantsLayer = true
         toolbar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
-        let lbl = NSTextField(labelWithString: L("Connecting to Agent Wing virtual display…", "正在连接 Agent Wing 虚拟副屏实时画面…"))
+        let lbl = NSTextField(labelWithString: L("Connecting…", "正在连接副屏…"))
         lbl.translatesAutoresizingMaskIntoConstraints = false
         lbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         lbl.textColor = .secondaryLabelColor
         lbl.lineBreakMode = .byTruncatingTail
         statusLabel = lbl
 
-        let pin = NSButton(title: L("Always on Top", "置顶画中画"), target: self, action: #selector(togglePin))
+        let pin = NSButton(title: L("Pin", "置顶"), target: self, action: #selector(togglePin))
         pin.translatesAutoresizingMaskIntoConstraints = false
         pin.setButtonType(.pushOnPushOff)
         pin.bezelStyle = .rounded
         pin.controlSize = .small
         pinBtn = pin
 
-        let interact = NSButton(title: L("Interactive Control", "鼠标可点副屏"), target: self, action: #selector(toggleInteractive))
+        let interact = NSButton(title: L("Interactive", "可点击"), target: self, action: #selector(toggleInteractive))
         interact.translatesAutoresizingMaskIntoConstraints = false
         interact.setButtonType(.pushOnPushOff)
         interact.bezelStyle = .rounded
         interact.controlSize = .small
         interact.toolTip = L(
-            "Forward clicks, drag, scroll, and typing into the virtual display while snapping your cursor back.",
-            "开启后可直接点击、拖拽、滚轮和键入操作副屏窗口，操作完自动归位主屏鼠标。"
+            "Click, scroll, and type directly inside the virtual display.",
+            "开启后可直接在预览窗里点击、滚动和输入。"
         )
         interactBtn = interact
 
-        let pullAll = NSButton(title: L("Pull All Back", "全部拉回主屏"), target: self, action: #selector(restoreAllClicked))
+        let pullAll = NSButton(title: L("Pull All", "全部拉回"), target: self, action: #selector(restoreAllClicked))
         pullAll.translatesAutoresizingMaskIntoConstraints = false
         pullAll.bezelStyle = .rounded
         pullAll.controlSize = .small
 
-        let closeB = NSButton(title: L("Return (Esc)", "返回主屏 (Esc)"), target: self, action: #selector(closeClicked))
+        let closeB = NSButton(title: L("Close (Esc)", "关闭 (Esc)"), target: self, action: #selector(closeClicked))
         closeB.translatesAutoresizingMaskIntoConstraints = false
         closeB.bezelStyle = .rounded
         closeB.controlSize = .small
@@ -1981,7 +2059,7 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
 
         let msg = NSTextField(wrappingLabelWithString: L(
             "Screen Recording permission is required to preview the virtual display.\nEnable Agent Wing in System Settings and click Retry.",
-            "需要「屏幕录制」权限才能预览虚拟副屏画面。\n请在系统设置中勾选 Agent Wing，再点击重试连接。"
+            "需要「屏幕录制」权限才能预览虚拟副屏画面。\n请在系统设置中勾选「代理之翼 (Agent Wing)」，再点击重试连接。"
         ))
         msg.translatesAutoresizingMaskIntoConstraints = false
         msg.alignment = .center
@@ -2056,14 +2134,14 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
     private func startStream() {
         stopStream()
         guard let targetDID = vdisplayManager.activeDisplayID else {
-            showOverlay(L("Virtual display is not active yet. Enable Agent Wing Stage first.", "虚拟副屏尚未开启，请先开启「Agent 副屏待命」。"))
+            showOverlay(L("Virtual display is not active yet. Enable Agent Wing Stage first.", "虚拟副屏尚未开启，请先开启「代理之翼 · 副屏待命」。"))
             return
         }
         if !CGPreflightScreenCaptureAccess() {
             _ = CGRequestScreenCaptureAccess()
         }
         permOverlay?.isHidden = true
-        statusLabel?.stringValue = L("Connecting to Agent Wing (ID \(targetDID))…", "正在连接 Agent Wing (ID \(targetDID))…")
+        statusLabel?.stringValue = L("Connecting to Agent Wing (ID \(targetDID))…", "正在连接代理之翼副屏 (ID \(targetDID))…")
 
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
             guard let self = self else { return }
@@ -2125,7 +2203,7 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
                         self.permOverlay?.isHidden = true
                         self.statusLabel?.stringValue = L(
                             "Live 2x Retina · Agent Wing (\(scDisp.width)×\(scDisp.height) → \(pixW)×\(pixH))",
-                            "实时预览 · Agent Wing (\(scDisp.width)×\(scDisp.height) → \(pixW)×\(pixH) 2x HiDPI)"
+                            "实时预览 · 代理之翼副屏 (\(scDisp.width)×\(scDisp.height) → \(pixW)×\(pixH) 2x HiDPI)"
                         )
                     }
                 }
@@ -2344,6 +2422,425 @@ final class LocalHTTPServer {
     }
 }
 
+// MARK: - Native Settings Window Controller (Live Language Switch + Preferences)
+
+struct SettingsSnapshot {
+    let language: AppLanguage
+    let hudOpacity: Double
+    let popupAllModes: Bool
+    let muted: Bool
+    let excludeFromCapture: Bool
+    let autoParkEnabled: Bool
+    let autoReturnEnabled: Bool
+    let port: UInt16
+}
+
+final class SettingsWindowController: NSObject {
+    private var window: NSWindow?
+    private var langSegment: NSSegmentedControl?
+    private var opacitySlider: NSSlider?
+    private var opacityValLabel: NSTextField?
+    private var popupAllCheck: NSButton?
+    private var muteCheck: NSButton?
+    private var hideShareCheck: NSButton?
+    private var autoParkCheck: NSButton?
+    private var autoReturnCheck: NSButton?
+
+    var snapshotProvider: (() -> SettingsSnapshot)?
+    var onLanguageChanged: ((AppLanguage) -> Void)?
+    var onOpacityChanged: ((Double) -> Void)?
+    var onPopupAllChanged: ((Bool) -> Void)?
+    var onMutedChanged: ((Bool) -> Void)?
+    var onExcludeCaptureChanged: ((Bool) -> Void)?
+    var onAutoParkChanged: ((Bool) -> Void)?
+    var onAutoReturnChanged: ((Bool) -> Void)?
+
+    func showWindow() {
+        if window == nil {
+            buildWindow()
+        } else {
+            syncFromState()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()
+    }
+
+    func rebuildForLanguageChange() {
+        let wasVisible = window?.isVisible ?? false
+        let prevOrigin = window?.frame.origin
+        window?.orderOut(nil)
+        window = nil
+        if wasVisible {
+            buildWindow()
+            if let orig = prevOrigin {
+                window?.setFrameOrigin(orig)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKeyAndOrderFront(nil)
+            window?.orderFrontRegardless()
+        }
+    }
+
+    func syncIfVisible() {
+        guard let w = window, w.isVisible else { return }
+        syncFromState()
+    }
+
+    private func syncFromState() {
+        guard let snap = snapshotProvider?() else { return }
+        switch snap.language {
+        case .auto: langSegment?.selectedSegment = 0
+        case .zh: langSegment?.selectedSegment = 1
+        case .en: langSegment?.selectedSegment = 2
+        }
+        opacitySlider?.doubleValue = snap.hudOpacity
+        opacityValLabel?.stringValue = "\(Int(round(snap.hudOpacity * 100)))%"
+        popupAllCheck?.state = snap.popupAllModes ? .on : .off
+        muteCheck?.state = snap.muted ? .on : .off
+        hideShareCheck?.state = snap.excludeFromCapture ? .on : .off
+        autoParkCheck?.state = snap.autoParkEnabled ? .on : .off
+        autoReturnCheck?.state = snap.autoReturnEnabled ? .on : .off
+    }
+
+    private func makeSectionTitle(_ text: String) -> NSTextField {
+        let tf = NSTextField(labelWithString: text)
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        tf.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+        tf.textColor = .secondaryLabelColor
+        return tf
+    }
+
+    private func makeDivider() -> NSBox {
+        let box = NSBox()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.boxType = .separator
+        return box
+    }
+
+    private func buildWindow() {
+        let snap = snapshotProvider?() ?? SettingsSnapshot(
+            language: LocalizationManager.shared.language,
+            hudOpacity: 0.25,
+            popupAllModes: true,
+            muted: false,
+            excludeFromCapture: false,
+            autoParkEnabled: true,
+            autoReturnEnabled: false,
+            port: 18765
+        )
+
+        let w = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 496, height: 536),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        w.title = L("Agent Wing — Settings", "代理之翼 · 设置")
+        w.center()
+        w.isReleasedWhenClosed = false
+
+        let root = NSView(frame: w.contentView!.bounds)
+        root.autoresizingMask = [.width, .height]
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = NSApp.applicationIconImage
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+
+        let brandLabel = NSTextField(labelWithString: L("Agent Wing", "代理之翼"))
+        brandLabel.translatesAutoresizingMaskIntoConstraints = false
+        brandLabel.font = NSFont.systemFont(ofSize: 20, weight: .bold)
+        brandLabel.textColor = .labelColor
+
+        let verLabel = NSTextField(labelWithString: L(
+            "Virtual display & HUD for macOS · v1.0.0",
+            "macOS 虚拟副屏与悬浮提示 · v1.0.0"
+        ))
+        verLabel.translatesAutoresizingMaskIntoConstraints = false
+        verLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        verLabel.textColor = .secondaryLabelColor
+
+        let div1 = makeDivider()
+
+        let langSec = makeSectionTitle(L("Language", "语言"))
+        let seg = NSSegmentedControl(
+            labels: [L("System", "跟随系统"), "简体中文", "English"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(onLangSegmentChanged(_:))
+        )
+        seg.translatesAutoresizingMaskIntoConstraints = false
+        seg.segmentStyle = .rounded
+        switch snap.language {
+        case .auto: seg.selectedSegment = 0
+        case .zh: seg.selectedSegment = 1
+        case .en: seg.selectedSegment = 2
+        }
+        self.langSegment = seg
+
+        let langDesc = NSTextField(labelWithString: L(
+            "Takes effect immediately.",
+            "切换后立即生效，无需重启。"
+        ))
+        langDesc.translatesAutoresizingMaskIntoConstraints = false
+        langDesc.font = NSFont.systemFont(ofSize: 11.5)
+        langDesc.textColor = .secondaryLabelColor
+
+        let div2 = makeDivider()
+
+        let hudSec = makeSectionTitle(L("Floating HUD", "悬浮提示"))
+
+        let opLabel = NSTextField(labelWithString: L("Opacity:", "透明度："))
+        opLabel.translatesAutoresizingMaskIntoConstraints = false
+        opLabel.font = NSFont.systemFont(ofSize: 13)
+
+        let opVal = NSTextField(labelWithString: "\(Int(round(snap.hudOpacity * 100)))%")
+        opVal.translatesAutoresizingMaskIntoConstraints = false
+        opVal.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        opVal.alignment = .right
+        self.opacityValLabel = opVal
+
+        let opSlider = NSSlider(value: snap.hudOpacity, minValue: 0.15, maxValue: 1.0, target: self, action: #selector(onSliderChanged(_:)))
+        opSlider.translatesAutoresizingMaskIntoConstraints = false
+        opSlider.isContinuous = true
+        self.opacitySlider = opSlider
+
+        let cbAll = NSButton(
+            checkboxWithTitle: L("Show HUD for all modes (Main, Wing & Background)", "显示所有模式（主屏、副屏与后台）"),
+            target: self,
+            action: #selector(onTogglePopupAll(_:))
+        )
+        cbAll.translatesAutoresizingMaskIntoConstraints = false
+        cbAll.state = snap.popupAllModes ? .on : .off
+        self.popupAllCheck = cbAll
+
+        let cbMute = NSButton(
+            checkboxWithTitle: L("Hide floating HUD (menu bar icon only)", "隐藏浮窗（仅保留菜单栏图标变色）"),
+            target: self,
+            action: #selector(onToggleMute(_:))
+        )
+        cbMute.translatesAutoresizingMaskIntoConstraints = false
+        cbMute.state = snap.muted ? .on : .off
+        self.muteCheck = cbMute
+
+        let cbHideShare = NSButton(
+            checkboxWithTitle: L("Hide HUD during screen sharing", "共享屏幕或远程桌面时隐藏浮窗"),
+            target: self,
+            action: #selector(onToggleHideShare(_:))
+        )
+        cbHideShare.translatesAutoresizingMaskIntoConstraints = false
+        cbHideShare.state = snap.excludeFromCapture ? .on : .off
+        self.hideShareCheck = cbHideShare
+
+        let div3 = makeDivider()
+
+        let vdSec = makeSectionTitle(L("Virtual Display", "虚拟副屏"))
+        let cbPark = NSButton(
+            checkboxWithTitle: L("Move apps to virtual display when controlled by an agent", "Agent 操控桌面应用时自动移到副屏"),
+            target: self,
+            action: #selector(onToggleAutoPark(_:))
+        )
+        cbPark.translatesAutoresizingMaskIntoConstraints = false
+        cbPark.state = snap.autoParkEnabled ? .on : .off
+        self.autoParkCheck = cbPark
+
+        let cbReturn = NSButton(
+            checkboxWithTitle: L("Return apps to main display after task finishes (off by default)", "任务结束后自动搬回主屏（默认关闭）"),
+            target: self,
+            action: #selector(onToggleAutoReturn(_:))
+        )
+        cbReturn.translatesAutoresizingMaskIntoConstraints = false
+        cbReturn.state = snap.autoReturnEnabled ? .on : .off
+        self.autoReturnCheck = cbReturn
+
+        let div4 = makeDivider()
+
+        let permSec = makeSectionTitle(L("Permissions", "系统权限"))
+        let axTrusted = AXIsProcessTrusted()
+        let scTrusted = CGPreflightScreenCaptureAccess()
+
+        let permStatus = NSTextField(labelWithString: L(
+            "Accessibility: \(axTrusted ? "Granted" : "Not Granted")   ·   Screen Recording: \(scTrusted ? "Granted" : "Not Granted")",
+            "辅助功能：\(axTrusted ? "已开启" : "未开启")   ·   屏幕录制：\(scTrusted ? "已开启" : "未开启")"
+        ))
+        permStatus.translatesAutoresizingMaskIntoConstraints = false
+        permStatus.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        permStatus.textColor = (axTrusted && scTrusted) ? .systemGreen : .secondaryLabelColor
+
+        let axBtn = NSButton(title: L("Accessibility…", "辅助功能…"), target: self, action: #selector(openAXSettings))
+        axBtn.translatesAutoresizingMaskIntoConstraints = false
+        axBtn.bezelStyle = .rounded
+        axBtn.controlSize = .small
+
+        let scBtn = NSButton(title: L("Screen Recording…", "屏幕录制…"), target: self, action: #selector(openSCSettings))
+        scBtn.translatesAutoresizingMaskIntoConstraints = false
+        scBtn.bezelStyle = .rounded
+        scBtn.controlSize = .small
+
+        let apiFooter = NSTextField(labelWithString: "127.0.0.1:\(snap.port)")
+        apiFooter.translatesAutoresizingMaskIntoConstraints = false
+        apiFooter.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        apiFooter.textColor = .tertiaryLabelColor
+
+        let closeBtn = NSButton(title: L("Done", "完成"), target: self, action: #selector(onClose))
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeBtn.bezelStyle = .rounded
+        closeBtn.keyEquivalent = "\u{1b}"
+
+        for v in [
+            iconView, brandLabel, verLabel, div1,
+            langSec, seg, langDesc, div2,
+            hudSec, opLabel, opVal, opSlider, cbAll, cbMute, cbHideShare, div3,
+            vdSec, cbPark, cbReturn, div4,
+            permSec, permStatus, axBtn, scBtn, apiFooter, closeBtn,
+        ] {
+            root.addSubview(v)
+        }
+
+        NSLayoutConstraint.activate([
+            iconView.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
+            iconView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            iconView.widthAnchor.constraint(equalToConstant: 44),
+            iconView.heightAnchor.constraint(equalToConstant: 44),
+
+            brandLabel.topAnchor.constraint(equalTo: iconView.topAnchor, constant: 1),
+            brandLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+
+            verLabel.topAnchor.constraint(equalTo: brandLabel.bottomAnchor, constant: 3),
+            verLabel.leadingAnchor.constraint(equalTo: brandLabel.leadingAnchor),
+
+            div1.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 14),
+            div1.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            div1.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+            langSec.topAnchor.constraint(equalTo: div1.bottomAnchor, constant: 12),
+            langSec.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            seg.topAnchor.constraint(equalTo: langSec.bottomAnchor, constant: 8),
+            seg.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            seg.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+
+            langDesc.topAnchor.constraint(equalTo: seg.bottomAnchor, constant: 6),
+            langDesc.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            div2.topAnchor.constraint(equalTo: langDesc.bottomAnchor, constant: 12),
+            div2.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            div2.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+            hudSec.topAnchor.constraint(equalTo: div2.bottomAnchor, constant: 12),
+            hudSec.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            opLabel.topAnchor.constraint(equalTo: hudSec.bottomAnchor, constant: 8),
+            opLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            opVal.centerYAnchor.constraint(equalTo: opLabel.centerYAnchor),
+            opVal.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+
+            opSlider.topAnchor.constraint(equalTo: opLabel.bottomAnchor, constant: 6),
+            opSlider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            opSlider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+
+            cbAll.topAnchor.constraint(equalTo: opSlider.bottomAnchor, constant: 10),
+            cbAll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            cbMute.topAnchor.constraint(equalTo: cbAll.bottomAnchor, constant: 8),
+            cbMute.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            cbHideShare.topAnchor.constraint(equalTo: cbMute.bottomAnchor, constant: 8),
+            cbHideShare.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            div3.topAnchor.constraint(equalTo: cbHideShare.bottomAnchor, constant: 12),
+            div3.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            div3.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+            vdSec.topAnchor.constraint(equalTo: div3.bottomAnchor, constant: 12),
+            vdSec.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            cbPark.topAnchor.constraint(equalTo: vdSec.bottomAnchor, constant: 8),
+            cbPark.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            cbReturn.topAnchor.constraint(equalTo: cbPark.bottomAnchor, constant: 8),
+            cbReturn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            div4.topAnchor.constraint(equalTo: cbReturn.bottomAnchor, constant: 12),
+            div4.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            div4.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+            permSec.topAnchor.constraint(equalTo: div4.bottomAnchor, constant: 12),
+            permSec.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            permStatus.topAnchor.constraint(equalTo: permSec.bottomAnchor, constant: 6),
+            permStatus.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            axBtn.topAnchor.constraint(equalTo: permStatus.bottomAnchor, constant: 8),
+            axBtn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            scBtn.centerYAnchor.constraint(equalTo: axBtn.centerYAnchor),
+            scBtn.leadingAnchor.constraint(equalTo: axBtn.trailingAnchor, constant: 8),
+
+            apiFooter.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            apiFooter.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+
+            closeBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            closeBtn.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+        ])
+
+        w.contentView = root
+        self.window = w
+    }
+
+    @objc private func onLangSegmentChanged(_ sender: NSSegmentedControl) {
+        let lang: AppLanguage
+        switch sender.selectedSegment {
+        case 1: lang = .zh
+        case 2: lang = .en
+        default: lang = .auto
+        }
+        onLanguageChanged?(lang)
+    }
+
+    @objc private func onSliderChanged(_ sender: NSSlider) {
+        let val = min(1.0, max(0.15, sender.doubleValue))
+        opacityValLabel?.stringValue = "\(Int(round(val * 100)))%"
+        onOpacityChanged?(val)
+    }
+
+    @objc private func onTogglePopupAll(_ sender: NSButton) {
+        onPopupAllChanged?(sender.state == .on)
+    }
+
+    @objc private func onToggleMute(_ sender: NSButton) {
+        onMutedChanged?(sender.state == .on)
+    }
+
+    @objc private func onToggleHideShare(_ sender: NSButton) {
+        onExcludeCaptureChanged?(sender.state == .on)
+    }
+
+    @objc private func onToggleAutoPark(_ sender: NSButton) {
+        onAutoParkChanged?(sender.state == .on)
+    }
+
+    @objc private func onToggleAutoReturn(_ sender: NSButton) {
+        onAutoReturnChanged?(sender.state == .on)
+    }
+
+    @objc private func openAXSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openSCSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func onClose() { window?.orderOut(nil) }
+}
+
 // MARK: - App Delegate & State Orchestrator
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -2351,6 +2848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hudController: HUDWindowController!
     private var historyStore: HistoryStore!
     private var historyWindowController: HistoryWindowController!
+    private var settingsWindowController: SettingsWindowController!
     private var vdisplayManager: HiDPIVirtualDisplayManager!
     private var windowManager: NativeWindowManager!
     private var previewController: VirtualDisplayPreviewWindowController!
@@ -2363,6 +2861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appHolds: [String: [String: Double]] = [:]     // appName -> [holdID: expireAt]
     private var pendingReturns: [String: Double] = [:]         // appName -> returnAt
     private var autoParkEnabled: Bool = true
+    private var autoReturnEnabled: Bool = false
     private var muted: Bool = false
     private var popupAllModes: Bool = true
     private var excludeFromCapture: Bool = false
@@ -2388,6 +2887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         historyStore = HistoryStore()
         historyWindowController = HistoryWindowController(store: historyStore)
+        settingsWindowController = SettingsWindowController()
         vdisplayManager = HiDPIVirtualDisplayManager()
         windowManager = NativeWindowManager()
         previewController = VirtualDisplayPreviewWindowController(vdisplayManager: vdisplayManager) { [weak self] in
@@ -2401,7 +2901,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             autoParkEnabled = true
         }
+        if UserDefaults.standard.object(forKey: "autoReturnEnabled") != nil {
+            autoReturnEnabled = UserDefaults.standard.bool(forKey: "autoReturnEnabled")
+        } else {
+            autoReturnEnabled = false
+        }
         hudController = HUDWindowController(initialOpacity: hudOpacity)
+
+        settingsWindowController.snapshotProvider = { [weak self] in
+            guard let self = self else {
+                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, port: 18765)
+            }
+            self.stateLock.lock()
+            let snap = SettingsSnapshot(
+                language: LocalizationManager.shared.language,
+                hudOpacity: self.hudOpacity,
+                popupAllModes: self.popupAllModes,
+                muted: self.muted,
+                excludeFromCapture: self.excludeFromCapture,
+                autoParkEnabled: self.autoParkEnabled,
+                autoReturnEnabled: self.autoReturnEnabled,
+                port: self.listenPort
+            )
+            self.stateLock.unlock()
+            return snap
+        }
+        settingsWindowController.onLanguageChanged = { [weak self] lang in
+            self?.applyLanguageChange(lang)
+        }
+        settingsWindowController.onOpacityChanged = { [weak self] op in
+            guard let self = self else { return }
+            self.stateLock.lock(); self.hudOpacity = op; self.stateLock.unlock()
+            UserDefaults.standard.set(op, forKey: "hudOpacity")
+            self.hudController.setOpacity(op)
+            self.hudController.showOpacityPreview(anchorFrame: self.statusItem.button?.window?.frame)
+        }
+        settingsWindowController.onPopupAllChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock(); self.popupAllModes = on; self.stateLock.unlock()
+            self.triggerUIRefresh()
+        }
+        settingsWindowController.onMutedChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock(); self.muted = on; self.stateLock.unlock()
+            self.triggerUIRefresh()
+        }
+        settingsWindowController.onExcludeCaptureChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock(); self.excludeFromCapture = on; self.stateLock.unlock()
+            self.hudController.setExcludeFromCapture(on)
+        }
+        settingsWindowController.onAutoParkChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock(); self.autoParkEnabled = on; self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "autoParkEnabled")
+        }
+        settingsWindowController.onAutoReturnChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            self.autoReturnEnabled = on
+            if !on { self.pendingReturns.removeAll() }
+            self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "autoReturnEnabled")
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusBarUI()
@@ -2489,10 +3051,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for app in appsToAutoReturn {
             pendingReturns.removeValue(forKey: app)
         }
-        let autoEnabled = autoParkEnabled
+        let shouldAutoReturn = autoParkEnabled && autoReturnEnabled
         stateLock.unlock()
 
-        if autoEnabled && !appsToAutoReturn.isEmpty {
+        if shouldAutoReturn && !appsToAutoReturn.isEmpty {
             let vdb = vdisplayManager.activeDisplayBounds()
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self = self else { return }
@@ -2594,8 +3156,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             btn.image = makeStarIcon(color: nil, muted: muted)
             btn.title = ""
             btn.toolTip = muted
-                ? L("Agent Wing (HUD Muted)", "Agent Wing 代理之翼（浮窗已静音）")
-                : L("Agent Wing (Idle)", "Agent Wing 代理之翼（空闲）")
+                ? L("Agent Wing (HUD Muted)", "代理之翼（浮窗已静音）")
+                : L("Agent Wing (Idle)", "代理之翼（空闲）")
+        }
+    }
+
+    private func applyLanguageChange(_ lang: AppLanguage) {
+        LocalizationManager.shared.setLanguage(lang)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.updateStatusBarUI()
+            self.settingsWindowController.rebuildForLanguageChange()
+            self.historyWindowController.rebuildForLanguageChange()
+            self.previewController.rebuildForLanguageChange()
         }
     }
 
@@ -2660,10 +3233,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let excl = excludeFromCapture
             let op = hudOpacity
             let autoOn = autoParkEnabled
+            let autoRet = autoReturnEnabled
             stateLock.unlock()
             return (200, jsonBytes([
                 "ok": true,
-                "app": "Agent Wing",
+                "app": appBrandName,
+                "language": LocalizationManager.shared.language.rawValue,
                 "version": "1.0.0",
                 "port": Int(listenPort),
                 "pid": ProcessInfo.processInfo.processIdentifier,
@@ -2673,6 +3248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "remote_visible": !excl,
                 "hud_opacity": op,
                 "auto_park_enabled": autoOn,
+                "auto_return_enabled": autoRet,
                 "stage_active": windowManager.isStageActive,
                 "standby_chrome_window_id": windowManager.standbyChromeWindowID as Any,
                 "accessibility_trusted": AXIsProcessTrusted(),
@@ -2714,6 +3290,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if method == "POST" && path == "/history/open" {
             DispatchQueue.main.async { [weak self] in self?.historyWindowController.showWindow() }
             return (200, jsonBytes(["ok": true]))
+        }
+
+        if method == "POST" && path == "/settings/open" {
+            DispatchQueue.main.async { [weak self] in self?.settingsWindowController.showWindow() }
+            return (200, jsonBytes(["ok": true]))
+        }
+
+        if method == "POST" && path == "/language" {
+            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let raw = obj["language"] as? String,
+               let parsed = AppLanguage(rawValue: raw.lowercased()) {
+                applyLanguageChange(parsed)
+                return (200, jsonBytes(["ok": true, "language": parsed.rawValue, "brand": appBrandName]))
+            }
+            return (400, jsonBytes(["ok": false, "error": "language must be auto, en, or zh"]))
         }
 
         if method == "POST" && path == "/history/clear" {
@@ -2889,22 +3480,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if method == "GET" && path == "/vdisplay/auto-config" {
             stateLock.lock()
             let en = autoParkEnabled
+            let ret = autoReturnEnabled
             let heldApps = Array(appHolds.keys)
             let pending = Array(pendingReturns.keys)
             stateLock.unlock()
-            return (200, jsonBytes(["ok": true, "enabled": en, "held_apps": heldApps, "pending_returns": pending]))
+            return (200, jsonBytes(["ok": true, "enabled": en, "auto_return_enabled": ret, "held_apps": heldApps, "pending_returns": pending]))
         }
 
         if method == "POST" && path == "/vdisplay/auto-config" {
-            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-               let en = obj["enabled"] as? Bool {
-                stateLock.lock()
-                autoParkEnabled = en
-                stateLock.unlock()
-                DispatchQueue.main.async { UserDefaults.standard.set(en, forKey: "autoParkEnabled") }
-                return (200, jsonBytes(["ok": true, "enabled": en]))
+            guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                return (400, jsonBytes(["ok": false, "error": "invalid json"]))
             }
-            return (400, jsonBytes(["ok": false, "error": "missing enabled boolean"]))
+            let newPark = obj["enabled"] as? Bool
+            let newRet = obj["auto_return_enabled"] as? Bool
+            if newPark == nil && newRet == nil {
+                return (400, jsonBytes(["ok": false, "error": "missing enabled or auto_return_enabled boolean"]))
+            }
+            stateLock.lock()
+            if let p = newPark { autoParkEnabled = p }
+            if let r = newRet {
+                autoReturnEnabled = r
+                if !r { pendingReturns.removeAll() }
+            }
+            let curPark = autoParkEnabled
+            let curRet = autoReturnEnabled
+            stateLock.unlock()
+            DispatchQueue.main.async {
+                if let p = newPark { UserDefaults.standard.set(p, forKey: "autoParkEnabled") }
+                if let r = newRet { UserDefaults.standard.set(r, forKey: "autoReturnEnabled") }
+                self.settingsWindowController.syncIfVisible()
+            }
+            return (200, jsonBytes(["ok": true, "enabled": curPark, "auto_return_enabled": curRet]))
         }
 
         if method == "POST" && path == "/vdisplay/app-hold" {
@@ -3150,13 +3756,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let statusLine: String
         if fgCount > 0 {
-            statusLine = L("Status: Main Screen Active (\(fgCount))", "状态：主屏操控中（\(fgCount) 项）")
+            statusLine = L("Active on Main (\(fgCount))", "主屏运行中（\(fgCount)）")
         } else if vdCount > 0 {
-            statusLine = L("Status: Flying on Virtual Wing (\(vdCount))", "状态：虚拟副屏运行中（\(vdCount) 项）")
+            statusLine = L("Active on Wing (\(vdCount))", "副屏运行中（\(vdCount)）")
         } else if bgCount > 0 {
-            statusLine = L("Status: Background Active (\(bgCount))", "状态：后台静默操控中（\(bgCount) 项）")
+            statusLine = L("Background (\(bgCount))", "后台运行中（\(bgCount)）")
         } else {
-            statusLine = L("Agent Wing · Idle", "Agent Wing 代理之翼 · 空闲")
+            statusLine = L("Agent Wing · Idle", "代理之翼 · 空闲")
         }
         let headerItem = NSMenuItem(title: statusLine, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
@@ -3184,18 +3790,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let histCount = historyStore.count()
         let openHistItem = NSMenuItem(
-            title: L("Activity History & Inspector… (\(histCount))", "查看操控历史记录…（共 \(histCount) 条）"),
+            title: L("Activity Log… (\(histCount))", "操作记录…（\(histCount)）"),
             action: #selector(openHistoryWindow),
             keyEquivalent: "h"
         )
         openHistItem.target = self
         menu.addItem(openHistItem)
 
-        let recentItem = NSMenuItem(title: L("Recent Activity (Last 10)", "最近 10 条快速预览"), action: nil, keyEquivalent: "")
+        let recentItem = NSMenuItem(title: L("Recent", "最近记录"), action: nil, keyEquivalent: "")
         let recentMenu = NSMenu()
         let recentList = historyStore.list(limit: 10)
         if recentList.isEmpty {
-            let emptyMi = NSMenuItem(title: L("No recent activity", "暂无历史记录"), action: nil, keyEquivalent: "")
+            let emptyMi = NSMenuItem(title: L("No records yet", "暂无记录"), action: nil, keyEquivalent: "")
             emptyMi.isEnabled = false
             recentMenu.addItem(emptyMi)
         } else {
@@ -3213,7 +3819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem.separator())
 
         let allPopupItem = NSMenuItem(
-            title: L("Show HUD for All Agent Modes", "每次操控电脑均显示浮窗（含后台/副屏）"),
+            title: L("Show HUD for All Modes", "显示所有模式（含副屏与后台）"),
             action: #selector(togglePopupAll),
             keyEquivalent: ""
         )
@@ -3222,7 +3828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(allPopupItem)
 
         let muteItem = NSMenuItem(
-            title: L("Mute Floating HUD (Menu Bar Glow Only)", "静音浮窗提示（仅保留菜单栏星标变色）"),
+            title: L("Hide Floating HUD (Menu Bar Only)", "隐藏浮窗（仅菜单栏变色）"),
             action: #selector(toggleMute),
             keyEquivalent: ""
         )
@@ -3230,18 +3836,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         muteItem.state = isMuted ? .on : .off
         menu.addItem(muteItem)
 
-        let sliderContainer = NSView(frame: NSRect(x: 0, y: 0, width: 282, height: 48))
+        let sliderContainer = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 46))
         let opTitle = NSTextField(labelWithString: L(
-            "Glass Opacity: \(Int(round(curOp * 100)))% (Click-Through)",
-            "毛玻璃透明度：\(Int(round(curOp * 100)))%（支持点击穿透）"
+            "HUD Opacity: \(Int(round(curOp * 100)))%",
+            "浮窗透明度：\(Int(round(curOp * 100)))%"
         ))
-        opTitle.frame = NSRect(x: 18, y: 26, width: 250, height: 16)
+        opTitle.frame = NSRect(x: 18, y: 24, width: 224, height: 16)
         opTitle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         opTitle.textColor = .labelColor
         self.opacityValueLabel = opTitle
 
         let slider = NSSlider(value: curOp, minValue: 0.15, maxValue: 1.0, target: self, action: #selector(onOpacitySliderChanged(_:)))
-        slider.frame = NSRect(x: 18, y: 4, width: 246, height: 20)
+        slider.frame = NSRect(x: 18, y: 3, width: 224, height: 20)
         slider.isContinuous = true
         sliderContainer.addSubview(opTitle)
         sliderContainer.addSubview(slider)
@@ -3249,14 +3855,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sliderItem.view = sliderContainer
         menu.addItem(sliderItem)
 
-        let opPresetsItem = NSMenuItem(title: L("Glass Opacity Presets", "毛玻璃透明度快捷档位"), action: nil, keyEquivalent: "")
+        let opPresetsItem = NSMenuItem(title: L("Opacity Presets", "透明度预设"), action: nil, keyEquivalent: "")
         let opPresetsMenu = NSMenu()
         let presets: [(String, Int)] = [
-            (L("15% (Ultra-Clear Liquid Glass)", "15%（极透水波毛玻璃）"), 15),
-            (L("25% (Clear Glass · Default)", "25%（最透毛玻璃 · 默认）"), 25),
-            (L("45% (Soft Frosted)", "45%（轻透毛玻璃）"), 45),
-            (L("70% (Balanced Frosted)", "70%（标准毛玻璃）"), 70),
-            (L("95% (High-Contrast)", "95%（高对比磨砂）"), 95),
+            (L("15% · Minimal", "15% · 极透"), 15),
+            (L("25% · Default", "25% · 轻透"), 25),
+            (L("50% · Medium", "50% · 适中"), 50),
+            (L("75% · Frosted", "75% · 磨砂"), 75),
+            (L("95% · Solid", "95% · 实色"), 95),
         ]
         for (label, pct) in presets {
             let pmi = NSMenuItem(title: label, action: #selector(onSelectOpacityPreset(_:)), keyEquivalent: "")
@@ -3269,7 +3875,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(opPresetsItem)
 
         let exclItem = NSMenuItem(
-            title: L("Hide HUD from Screen Sharing", "录屏级隐身（远程桌面/共享屏幕下不可见）"),
+            title: L("Hide During Screen Sharing", "共享屏幕时隐藏浮窗"),
             action: #selector(toggleExcludeCapture),
             keyEquivalent: ""
         )
@@ -3277,7 +3883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         exclItem.state = excl ? .on : .off
         menu.addItem(exclItem)
 
-        let clearItem = NSMenuItem(title: L("Clear Active HUD Cards", "清空当前活跃提示"), action: #selector(clearAll), keyEquivalent: "")
+        let clearItem = NSMenuItem(title: L("Clear Active Cards", "清空当前提示"), action: #selector(clearAll), keyEquivalent: "")
         clearItem.target = self
         clearItem.isEnabled = !list.isEmpty
         menu.addItem(clearItem)
@@ -3287,8 +3893,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let previewOpen = previewController.isVisible
         let previewItem = NSMenuItem(
             title: previewOpen
-                ? L("Close Live Virtual Display Preview", "关闭幕后副屏实时预览")
-                : L("Live Virtual Display Preview… (Esc to return)", "查看幕后副屏实时预览…（按 Esc 返回主屏）"),
+                ? L("Close Virtual Display View", "关闭副屏画面")
+                : L("Open Virtual Display View…", "打开副屏画面…"),
             action: #selector(toggleVDisplayPreview),
             keyEquivalent: "p"
         )
@@ -3301,7 +3907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let appName = fa.localizedName, !appName.isEmpty {
             cachedFrontApp = fa
             let moveFrontItem = NSMenuItem(
-                title: L("Move \"\(appName)\" to Virtual Wing", "将当前应用「\(appName)」移入虚拟副屏"),
+                title: L("Move \"\(appName)\" to Virtual Display", "把「\(appName)」移到副屏"),
                 action: #selector(moveFrontmostAppToVDisplay),
                 keyEquivalent: ""
             )
@@ -3317,18 +3923,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cachedVDisplayWindows = []
         }
         let vdWinsItem = NSMenuItem(
-            title: L("Windows on Virtual Wing (\(cachedVDisplayWindows.count), click to pull back)", "副屏中的窗口（\(cachedVDisplayWindows.count) 个，点击拉回主屏）"),
+            title: L("Windows on Virtual Display (\(cachedVDisplayWindows.count))", "副屏里的窗口（\(cachedVDisplayWindows.count)）"),
             action: nil,
             keyEquivalent: ""
         )
         let vdWinsSub = NSMenu()
         if cachedVDisplayWindows.isEmpty {
-            let emptyW = NSMenuItem(title: L("(No windows on virtual wing)", "（当前副屏无窗口）"), action: nil, keyEquivalent: "")
+            let emptyW = NSMenuItem(title: L("None", "暂无窗口"), action: nil, keyEquivalent: "")
             emptyW.isEnabled = false
             vdWinsSub.addItem(emptyW)
         } else {
             for (idx, w) in cachedVDisplayWindows.enumerated() {
-                let shortTitle = w.title.isEmpty ? L("Main Window", "主窗口") : (w.title.count > 34 ? String(w.title.prefix(34)) + "…" : w.title)
+                let shortTitle = w.title.isEmpty ? L("Window", "主窗口") : (w.title.count > 34 ? String(w.title.prefix(34)) + "…" : w.title)
                 let mi = NSMenuItem(title: "\(w.appName) — \(shortTitle)", action: #selector(pullBackVDisplayWindow(_:)), keyEquivalent: "")
                 mi.target = self
                 mi.tag = idx
@@ -3336,7 +3942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             vdWinsSub.addItem(NSMenuItem.separator())
             let pullAllSub = NSMenuItem(
-                title: L("Pull All Back to Main Screen (Keep Display)", "全部拉回主屏（保留虚拟副屏）"),
+                title: L("Pull All Back to Main Display", "全部拉回主屏"),
                 action: #selector(pullBackAllVDisplayWindows),
                 keyEquivalent: ""
             )
@@ -3349,8 +3955,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let stageActive = windowManager.isStageActive
         let stageToggleItem = NSMenuItem(
             title: stageActive
-                ? L("Agent Wing Stage: ON (Standby Chrome Ready)", "Agent 副屏待命：已开启（专用 Chrome 常驻）")
-                : L("Enable Agent Wing Stage (2x HiDPI + Standby Chrome)", "开启 Agent 副屏待命（2x HiDPI + 专用 Chrome）"),
+                ? L("Virtual Display: On", "副屏待命：已开启")
+                : L("Enable Virtual Display", "开启副屏待命"),
             action: #selector(toggleBackstage),
             keyEquivalent: "v"
         )
@@ -3359,7 +3965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(stageToggleItem)
 
         let autoParkItem = NSMenuItem(
-            title: L("Auto-Park App on Agent Control & Auto-Return", "操控时自动移入副屏，结束后自动移回主屏"),
+            title: L("Auto-Move Apps When Controlled", "Agent 操控时自动移到副屏"),
             action: #selector(toggleAutoPark),
             keyEquivalent: ""
         )
@@ -3368,7 +3974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(autoParkItem)
 
         let ensureChromeItem = NSMenuItem(
-            title: L("Ensure Standby Chrome Window on Virtual Wing", "确保专用 Chrome 窗口在副屏待命"),
+            title: L("Ensure Standby Chrome Window", "确保副屏 Chrome 窗口就绪"),
             action: #selector(ensureChromeBackstage),
             keyEquivalent: ""
         )
@@ -3376,7 +3982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(ensureChromeItem)
 
         let restoreAllItem = NSMenuItem(
-            title: L("Return All Windows & Disable Virtual Wing", "一键全部归回主屏并关闭虚拟副屏"),
+            title: L("Return All & Turn Off Display", "全部拉回主屏并关闭副屏"),
             action: #selector(stageOffAll),
             keyEquivalent: ""
         )
@@ -3385,14 +3991,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let demoItem = NSMenuItem(title: L("Run 8s Interactive HUD Demo", "演示悬浮窗与亮星（8 秒）"), action: #selector(runDemo), keyEquivalent: "")
+        let settingsItem = NSMenuItem(title: L("Settings…", "设置…"), action: #selector(openSettingsWindow), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let demoItem = NSMenuItem(title: L("Test HUD (8s)", "测试浮窗（8 秒）"), action: #selector(runDemo), keyEquivalent: "")
         demoItem.target = self
         menu.addItem(demoItem)
 
-        let quitItem = NSMenuItem(title: L("Quit Agent Wing", "退出 Agent Wing"), action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: L("Quit Agent Wing", "退出代理之翼"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
+
+    @objc private func openSettingsWindow() { settingsWindowController.showWindow() }
 
     @objc private func openHistoryWindow() { historyWindowController.showWindow() }
 
@@ -3411,8 +4023,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateLock.lock(); hudOpacity = clamped; stateLock.unlock()
         UserDefaults.standard.set(clamped, forKey: "hudOpacity")
         opacityValueLabel?.stringValue = L(
-            "Glass Opacity: \(Int(round(clamped * 100)))% (Click-Through)",
-            "毛玻璃透明度：\(Int(round(clamped * 100)))%（支持点击穿透）"
+            "HUD Opacity: \(Int(round(clamped * 100)))%",
+            "浮窗透明度：\(Int(round(clamped * 100)))%"
         )
         hudController.setOpacity(clamped)
         hudController.showOpacityPreview(anchorFrame: statusItem.button?.window?.frame)
@@ -3501,11 +4113,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = Date().timeIntervalSince1970
         let lease = TaskLease(
             id: demoId,
-            title: L("Researching docs on Standby Chrome", "正在副屏专用 Chrome 整理技术文档"),
-            detail: L("Extracting benchmark tables · your main screen stays untouched", "提取基准对比表 · 主屏鼠标与焦点完全不受干扰"),
-            source: "Agent Wing Demo",
+            title: L("Reading API documentation", "查阅 API 文档"),
+            detail: L("Opening reference pages", "打开文档页面"),
+            source: L("Demo", "演示"),
             targetApp: "Google Chrome",
-            origin: "Agent Wing · Built-in Demo",
+            origin: L("Built-in Test", "内置测试"),
             mode: .vdisplay,
             startedAt: now,
             updatedAt: now,
@@ -3524,7 +4136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.stateLock.lock()
             if var cur = self.leases[demoId] {
                 cur.step = 2
-                cur.detail = L("Summarizing 12 tabs into Markdown report", "汇总 12 个标签页并生成 Markdown 报告")
+                cur.detail = L("Comparing response schemas", "核对接口返回字段")
                 cur.updatedAt = Date().timeIntervalSince1970
                 self.leases[demoId] = cur
             }
@@ -3536,7 +4148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.stateLock.lock()
             if var cur = self.leases[demoId] {
                 cur.step = 3
-                cur.detail = L("Saving report & releasing virtual wing", "保存报告并释放副屏资源")
+                cur.detail = L("Writing summary notes", "写入整理笔记")
                 cur.updatedAt = Date().timeIntervalSince1970
                 self.leases[demoId] = cur
             }

@@ -196,6 +196,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("health", help="Check Agent Wing app health")
     sub.add_parser("status", help="Show active HUD leases and state")
     sub.add_parser("clear", help="Clear all active HUD cards")
+    sub.add_parser("settings", help="Open native Settings window")
+
+    p_lang = sub.add_parser("lang", help="Switch UI language live (auto / en / zh)")
+    p_lang.add_argument("language", choices=["auto", "en", "zh"])
 
     p_hist = sub.add_parser("history", help="Show recent agent activity history")
     p_hist.add_argument("--clear", action="store_true", help="Clear history")
@@ -268,8 +272,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_rel.add_argument("--id", dest="hold_id", default="")
     p_rel.add_argument("--grace", type=float, default=10.0)
 
-    p_auto = vd_sub.add_parser("auto-park", help="Get or toggle on-demand auto-park/auto-return")
+    p_auto = vd_sub.add_parser("auto-park", help="Get or toggle auto-moving apps to virtual display")
     p_auto.add_argument("state", choices=["status", "on", "off"], nargs="?", default="status")
+
+    p_autoret = vd_sub.add_parser("auto-return", help="Get or toggle auto-returning apps after finish (off by default)")
+    p_autoret.add_argument("state", choices=["status", "on", "off"], nargs="?", default="status")
 
     args = parser.parse_args(argv)
 
@@ -282,6 +289,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.cmd == "clear":
         _, data = _req("POST", "/clear", {})
+        _print_json(data)
+        return 0
+    if args.cmd == "settings":
+        _, data = _req("POST", "/settings/open", {})
+        _print_json(data)
+        return 0
+    if args.cmd == "lang":
+        _, data = _req("POST", "/language", {"language": args.language})
         _print_json(data)
         return 0
     if args.cmd == "history":
@@ -341,7 +356,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.cmd == "demo":
         lid = start_lease(
             title="Researching benchmarks on Standby Chrome",
-            detail="Collecting latency tables · main screen stays untouched",
+            detail="Collecting latency tables across 12 tabs",
             target_app="Google Chrome",
             mode=args.mode,
             est_sec=8.0,
@@ -388,6 +403,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 _, data = _req("GET", "/vdisplay/auto-config")
             else:
                 _, data = _req("POST", "/vdisplay/auto-config", {"enabled": args.state == "on"})
+        elif sc == "auto-return":
+            if args.state == "status":
+                _, data = _req("GET", "/vdisplay/auto-config")
+            else:
+                _, data = _req("POST", "/vdisplay/auto-config", {"auto_return_enabled": args.state == "on"})
         else:
             data = {"ok": False, "error": "unknown stage command"}
         _print_json(data)
