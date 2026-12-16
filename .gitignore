@@ -1,0 +1,10 @@
+.DS_Store
+dist/
+build/
+*.app/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+*.tmp
+.env
