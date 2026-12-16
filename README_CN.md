@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="README.md">English</a> | <strong>简体中文</strong>
+    <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README_JA.md">日本語</a> · <a href="README_KO.md">한국어</a> · <a href="README_ES.md">Español</a>
   </p>
 
   <p>
@@ -21,7 +21,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/hero-showcase.png" width="100%" alt="Agent Wing 代理之翼 总览图" />
+  <img src="docs/assets/hero-showcase-zh.png" width="100%" alt="Agent Wing 代理之翼 Mac 桌面右上角实景展示图" />
 </p>
 
 ---
@@ -58,7 +58,7 @@
 - **四色状态一目了然**：天蓝（虚拟副屏隔离运行）、绯红（主屏前台操控提醒）、青绿（后台静默）、紫罗兰（超时提醒）。
 
 <p align="center">
-  <img src="docs/assets/hud-modes.png" width="100%" alt="Agent Wing 四色点击穿透悬浮 HUD" />
+  <img src="docs/assets/hud-modes-zh.png" width="100%" alt="Agent Wing 四色点击穿透悬浮 HUD" />
 </p>
 
 ### 4. 操控历史与命令来源审计窗口
@@ -66,7 +66,7 @@
 - 按 **`⌘H`** 打开原生历史窗口，随时审计哪个工具/Hook 在何时操控了哪个 App、耗时多久，并查看完整命令来源。
 
 <p align="center">
-  <img src="docs/assets/history-window.png" width="88%" alt="Agent Wing 原生操控历史与来源追踪窗口" />
+  <img src="docs/assets/history-window-zh.png" width="88%" alt="Agent Wing 原生操控历史与来源追踪窗口" />
 </p>
 
 ---
