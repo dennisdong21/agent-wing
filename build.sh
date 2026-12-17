@@ -21,7 +21,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <dict>
   <key>CFBundleName</key><string>Agent Wing</string>
   <key>CFBundleDisplayName</key><string>Agent Wing</string>
-  <key>CFBundleIdentifier</key><string>com.agentwing.app</string>
+  <key>CFBundleIdentifier</key><string>io.agentwing.app</string>
   <key>CFBundleVersion</key><string>1.0.0</string>
   <key>CFBundleShortVersionString</key><string>1.0.0</string>
   <key>CFBundleExecutable</key><string>AgentWing</string>

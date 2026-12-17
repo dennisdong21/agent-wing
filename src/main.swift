@@ -1906,7 +1906,7 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
     private var interactBtn: NSButton?
 
     private var stream: SCStream?
-    private let captureQueue = DispatchQueue(label: "com.agentwing.app.vdisplay-preview", qos: .userInteractive)
+    private let captureQueue = DispatchQueue(label: "io.agentwing.app.vdisplay-preview", qos: .userInteractive)
     private var previousApp: NSRunningApplication?
     private var isPinned: Bool = false
     private var isInteractive: Bool = false
@@ -2315,7 +2315,7 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
 final class LocalHTTPServer {
     private let port: UInt16
     private var listenFD: Int32 = -1
-    private let queue = DispatchQueue(label: "com.agentwing.app.http", qos: .userInitiated, attributes: .concurrent)
+    private let queue = DispatchQueue(label: "io.agentwing.app.http", qos: .userInitiated, attributes: .concurrent)
     private let handler: (String, String, Data) -> (Int, Data)
 
     init(port: UInt16, handler: @escaping (String, String, Data) -> (Int, Data)) {
