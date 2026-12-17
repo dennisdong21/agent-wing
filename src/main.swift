@@ -525,12 +525,18 @@ final class NativeWindowManager {
             return (false, 0, "App '\(appName)' is not running")
         }
         var moved = 0
+        var alreadyParked = 0
         for pid in pids {
             let wins = axWindows(for: pid)
             for el in wins {
                 guard let cf = axFrame(el), cf.width >= 160, cf.height >= 120 else { continue }
                 let wid = axWindowID(el) ?? 0
-                if !isOnVirtualDisplay(cf, vdBounds: vdBounds) {
+                if isOnVirtualDisplay(cf, vdBounds: vdBounds) {
+                    if cf.width <= vdBounds.width + 20 && cf.height <= vdBounds.height + 20 {
+                        alreadyParked += 1
+                        continue
+                    }
+                } else {
                     lock.lock()
                     if wid != 0 {
                         state.savedWindowFrames["\(pid):\(wid)"] = SavedRect(cf)
@@ -545,7 +551,8 @@ final class NativeWindowManager {
                 }
             }
         }
-        return (moved > 0, moved, moved > 0 ? nil : "No windows moved for '\(appName)'")
+        let ok = (moved + alreadyParked) > 0
+        return (ok, moved, ok ? nil : "No windows moved for '\(appName)'")
     }
 
     func restoreAppFromVirtualDisplay(appName: String, vdBounds: CGRect?, forceUnpin: Bool) -> (ok: Bool, restored: Int) {
@@ -1228,8 +1235,10 @@ class HUDWindowController: NSObject {
     private let rootView: NSView
     private var glassBackingView: NSView!
     private var fallbackVisualEffectView: NSVisualEffectView?
+    private let scrimView: NSView
     private let accentBar: NSView
-    private let dotView: NSView
+    private let modePill: NSView
+    private let modePillLabel: NSTextField
     private let badgeLabel: NSTextField
     private let timerLabel: NSTextField
     private let titleLabel: NSTextField
@@ -1243,19 +1252,19 @@ class HUDWindowController: NSObject {
     private var isShown = false
     private var isPreviewingOpacity = false
     private var previewHideWorkItem: DispatchWorkItem?
-    private var currentOpacity: Double = 0.25
-    private let panelWidth: CGFloat = 408
-    private let panelHeight: CGFloat = 132
+    private var currentOpacity: Double = 0.72
+    private let panelWidth: CGFloat = 412
+    private let panelHeight: CGFloat = 136
 
     private func makeLegibleShadow() -> NSShadow {
         let s = NSShadow()
-        s.shadowColor = NSColor.black.withAlphaComponent(0.72)
-        s.shadowOffset = NSSize(width: 0, height: -1)
-        s.shadowBlurRadius = 3.5
+        s.shadowColor = NSColor.black.withAlphaComponent(0.55)
+        s.shadowOffset = NSSize(width: 0, height: -0.5)
+        s.shadowBlurRadius = 2.0
         return s
     }
 
-    init(initialOpacity: Double = 0.25) {
+    init(initialOpacity: Double = 0.72) {
         self.currentOpacity = min(1.0, max(0.15, initialOpacity))
         let rect = NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight)
         panel = HUDPanel(
@@ -1283,29 +1292,46 @@ class HUDWindowController: NSObject {
         rootView.layer?.borderWidth = 1.0
         rootView.layer?.borderColor = NSColor.white.withAlphaComponent(0.26).cgColor
 
-        let fgAccent = NSColor(srgbRed: 0.98, green: 0.24, blue: 0.42, alpha: 1.0)
+        scrimView = NSView(frame: rect)
+        scrimView.autoresizingMask = [.width, .height]
+        scrimView.wantsLayer = true
+        scrimView.layer?.cornerRadius = 16
+        scrimView.layer?.masksToBounds = true
+
+        let fgBarAccent = NSColor(srgbRed: 1.0, green: 0.28, blue: 0.46, alpha: 1.0)
+        let fgPillAccent = NSColor(srgbRed: 0.86, green: 0.16, blue: 0.32, alpha: 1.0)
         accentBar = NSView()
         accentBar.translatesAutoresizingMaskIntoConstraints = false
         accentBar.wantsLayer = true
-        accentBar.layer?.backgroundColor = fgAccent.cgColor
+        accentBar.layer?.backgroundColor = fgBarAccent.cgColor
 
-        dotView = NSView()
-        dotView.translatesAutoresizingMaskIntoConstraints = false
-        dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 5
-        dotView.layer?.backgroundColor = fgAccent.cgColor
+        modePill = NSView()
+        modePill.translatesAutoresizingMaskIntoConstraints = false
+        modePill.wantsLayer = true
+        modePill.layer?.cornerRadius = 5.5
+        modePill.layer?.backgroundColor = fgPillAccent.cgColor
+
+        modePillLabel = NSTextField(labelWithString: "")
+        modePillLabel.translatesAutoresizingMaskIntoConstraints = false
+        modePillLabel.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        modePillLabel.textColor = NSColor.white
+        modePillLabel.setContentHuggingPriority(.required, for: .horizontal)
+        modePillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         badgeLabel = NSTextField(labelWithString: "")
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        badgeLabel.font = NSFont.systemFont(ofSize: 12, weight: .bold)
-        badgeLabel.textColor = fgAccent
+        badgeLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        badgeLabel.textColor = NSColor.white
         badgeLabel.lineBreakMode = .byTruncatingTail
+        badgeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         timerLabel = NSTextField(labelWithString: "")
         timerLabel.translatesAutoresizingMaskIntoConstraints = false
         timerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .bold)
         timerLabel.textColor = NSColor.white
         timerLabel.alignment = .right
+        timerLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timerLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         titleLabel = NSTextField(labelWithString: "")
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1316,35 +1342,35 @@ class HUDWindowController: NSObject {
 
         detailLabel = NSTextField(labelWithString: "")
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
-        detailLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        detailLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        detailLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        detailLabel.textColor = NSColor.white.withAlphaComponent(0.95)
         detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.maximumNumberOfLines = 1
 
         durationLabel = NSTextField(labelWithString: "")
         durationLabel.translatesAutoresizingMaskIntoConstraints = false
         durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-        durationLabel.textColor = NSColor.white.withAlphaComponent(0.84)
+        durationLabel.textColor = NSColor.white.withAlphaComponent(0.86)
         durationLabel.lineBreakMode = .byTruncatingTail
         durationLabel.maximumNumberOfLines = 1
 
         extraLabel = NSTextField(labelWithString: "")
         extraLabel.translatesAutoresizingMaskIntoConstraints = false
-        extraLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        extraLabel.textColor = NSColor.white.withAlphaComponent(0.82)
+        extraLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        extraLabel.textColor = NSColor.white.withAlphaComponent(0.88)
         extraLabel.alignment = .right
 
         progressTrack = NSView()
         progressTrack.translatesAutoresizingMaskIntoConstraints = false
         progressTrack.wantsLayer = true
         progressTrack.layer?.cornerRadius = 3
-        progressTrack.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        progressTrack.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.24).cgColor
 
         progressFill = NSView()
         progressFill.translatesAutoresizingMaskIntoConstraints = false
         progressFill.wantsLayer = true
         progressFill.layer?.cornerRadius = 3
-        progressFill.layer?.backgroundColor = fgAccent.cgColor
+        progressFill.layer?.backgroundColor = fgBarAccent.cgColor
 
         super.init()
 
@@ -1352,7 +1378,7 @@ class HUDWindowController: NSObject {
             let gv = NSGlassEffectView(frame: rect)
             gv.autoresizingMask = [.width, .height]
             gv.cornerRadius = 16
-            gv.style = .clear
+            gv.style = .regular
             gv.appearance = NSAppearance(named: .darkAqua)
             glassBackingView = gv
         } else {
@@ -1370,6 +1396,7 @@ class HUDWindowController: NSObject {
         }
 
         rootView.addSubview(glassBackingView)
+        rootView.addSubview(scrimView)
 
         let textShadow = makeLegibleShadow()
         for lbl in [badgeLabel, timerLabel, titleLabel, detailLabel, durationLabel, extraLabel] {
@@ -1378,7 +1405,8 @@ class HUDWindowController: NSObject {
         }
 
         rootView.addSubview(accentBar)
-        rootView.addSubview(dotView)
+        rootView.addSubview(modePill)
+        modePill.addSubview(modePillLabel)
         rootView.addSubview(badgeLabel)
         rootView.addSubview(timerLabel)
         rootView.addSubview(titleLabel)
@@ -1396,25 +1424,27 @@ class HUDWindowController: NSObject {
             accentBar.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             accentBar.widthAnchor.constraint(equalToConstant: 4.5),
 
-            dotView.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 12),
-            dotView.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 14),
-            dotView.widthAnchor.constraint(equalToConstant: 10),
-            dotView.heightAnchor.constraint(equalToConstant: 10),
+            modePill.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 12),
+            modePill.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 12),
+            modePillLabel.leadingAnchor.constraint(equalTo: modePill.leadingAnchor, constant: 7),
+            modePillLabel.trailingAnchor.constraint(equalTo: modePill.trailingAnchor, constant: -7),
+            modePillLabel.topAnchor.constraint(equalTo: modePill.topAnchor, constant: 2.5),
+            modePillLabel.bottomAnchor.constraint(equalTo: modePill.bottomAnchor, constant: -2.5),
 
-            badgeLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 7),
-            badgeLabel.centerYAnchor.constraint(equalTo: dotView.centerYAnchor),
+            badgeLabel.leadingAnchor.constraint(equalTo: modePill.trailingAnchor, constant: 8),
+            badgeLabel.centerYAnchor.constraint(equalTo: modePill.centerYAnchor),
 
             timerLabel.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
-            timerLabel.centerYAnchor.constraint(equalTo: dotView.centerYAnchor),
+            timerLabel.centerYAnchor.constraint(equalTo: modePill.centerYAnchor),
             timerLabel.leadingAnchor.constraint(greaterThanOrEqualTo: badgeLabel.trailingAnchor, constant: 8),
 
             titleLabel.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 12),
             titleLabel.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
-            titleLabel.topAnchor.constraint(equalTo: badgeLabel.bottomAnchor, constant: 7),
+            titleLabel.topAnchor.constraint(equalTo: modePill.bottomAnchor, constant: 7),
 
             detailLabel.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 12),
             detailLabel.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 5),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4.5),
 
             durationLabel.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 12),
             durationLabel.topAnchor.constraint(equalTo: detailLabel.bottomAnchor, constant: 4),
@@ -1442,22 +1472,22 @@ class HUDWindowController: NSObject {
     var currentFrame: NSRect { panel.frame }
     var currentWindowID: CGWindowID { CGWindowID(panel.windowNumber) }
 
-    private var targetPanelAlpha: CGFloat {
-        let norm = (currentOpacity - 0.15) / 0.85
-        return CGFloat(0.74 + norm * 0.26)
-    }
+    // Keep text and pill badges 100% opaque; opacity slider controls the glass/scrim backdrop only.
+    private var targetPanelAlpha: CGFloat { 1.0 }
 
     private func applyGlassAppearance() {
         let op = min(1.0, max(0.15, currentOpacity))
         let norm = (op - 0.15) / 0.85
-        let tintAlpha = CGFloat(norm * norm * 0.72)
+        let scrimAlpha = CGFloat(0.48 + norm * 0.46)
+        let tintAlpha = CGFloat(0.20 + norm * 0.45)
         if #available(macOS 26.0, *), let gv = glassBackingView as? NSGlassEffectView {
-            gv.style = op < 0.65 ? .clear : .regular
-            gv.tintColor = tintAlpha < 0.005 ? nil : NSColor(srgbRed: 0.04, green: 0.05, blue: 0.08, alpha: tintAlpha)
+            gv.style = .regular
+            gv.tintColor = NSColor(srgbRed: 0.04, green: 0.05, blue: 0.08, alpha: tintAlpha)
         } else if let vev = fallbackVisualEffectView {
-            vev.alphaValue = CGFloat(0.28 + norm * 0.72)
+            vev.alphaValue = CGFloat(0.60 + norm * 0.40)
         }
-        rootView.layer?.borderColor = NSColor.white.withAlphaComponent(CGFloat(0.18 + norm * 0.16)).cgColor
+        scrimView.layer?.backgroundColor = NSColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: scrimAlpha).cgColor
+        rootView.layer?.borderColor = NSColor.white.withAlphaComponent(CGFloat(0.22 + norm * 0.12)).cgColor
         if isShown {
             panel.alphaValue = targetPanelAlpha
         }
@@ -1473,11 +1503,13 @@ class HUDWindowController: NSObject {
         isPreviewingOpacity = true
         positionUnderAnchor(anchorFrame)
 
-        let accent = NSColor.systemBlue
-        accentBar.layer?.backgroundColor = accent.cgColor
-        dotView.layer?.backgroundColor = accent.cgColor
-        badgeLabel.textColor = accent
-        progressFill.layer?.backgroundColor = accent.cgColor
+        let barAccent = NSColor(srgbRed: 0.26, green: 0.74, blue: 1.0, alpha: 1.0)
+        let pillAccent = NSColor(srgbRed: 0.06, green: 0.48, blue: 0.92, alpha: 1.0)
+        accentBar.layer?.backgroundColor = barAccent.cgColor
+        modePill.layer?.backgroundColor = pillAccent.cgColor
+        modePillLabel.stringValue = L("Preview", "预览")
+        badgeLabel.textColor = NSColor.white
+        progressFill.layer?.backgroundColor = barAccent.cgColor
 
         let pct = Int(round(currentOpacity * 100))
         badgeLabel.stringValue = L("Opacity Preview", "透明度预览")
@@ -1554,25 +1586,34 @@ class HUDWindowController: NSObject {
         positionUnderAnchor(anchorFrame)
 
         let overdue = primary.estSec > 0 && primary.remainingSec < 0
-        let accent: NSColor
+        let barAccent: NSColor
+        let pillAccent: NSColor
         let modeText = primary.mode.displayLabel
         if overdue {
-            accent = NSColor(srgbRed: 0.82, green: 0.26, blue: 1.0, alpha: 1.0)
+            barAccent = NSColor(srgbRed: 0.78, green: 0.44, blue: 1.0, alpha: 1.0)
+            pillAccent = NSColor(srgbRed: 0.56, green: 0.22, blue: 0.88, alpha: 1.0)
         } else {
             switch primary.mode {
-            case .foreground: accent = NSColor(srgbRed: 0.98, green: 0.24, blue: 0.42, alpha: 1.0)
-            case .vdisplay: accent = NSColor(srgbRed: 0.22, green: 0.72, blue: 1.0, alpha: 1.0)
-            case .background: accent = NSColor(srgbRed: 0.18, green: 0.85, blue: 0.78, alpha: 1.0)
+            case .foreground:
+                barAccent = NSColor(srgbRed: 1.0, green: 0.28, blue: 0.46, alpha: 1.0)
+                pillAccent = NSColor(srgbRed: 0.86, green: 0.16, blue: 0.32, alpha: 1.0)
+            case .vdisplay:
+                barAccent = NSColor(srgbRed: 0.26, green: 0.74, blue: 1.0, alpha: 1.0)
+                pillAccent = NSColor(srgbRed: 0.06, green: 0.48, blue: 0.92, alpha: 1.0)
+            case .background:
+                barAccent = NSColor(srgbRed: 0.20, green: 0.86, blue: 0.78, alpha: 1.0)
+                pillAccent = NSColor(srgbRed: 0.05, green: 0.56, blue: 0.52, alpha: 1.0)
             }
         }
 
-        accentBar.layer?.backgroundColor = accent.cgColor
-        dotView.layer?.backgroundColor = accent.cgColor
-        badgeLabel.textColor = accent
-        progressFill.layer?.backgroundColor = accent.cgColor
+        accentBar.layer?.backgroundColor = barAccent.cgColor
+        modePill.layer?.backgroundColor = pillAccent.cgColor
+        modePillLabel.stringValue = overdue ? L("Overdue", "超时") : modeText
+        badgeLabel.textColor = NSColor.white
+        progressFill.layer?.backgroundColor = barAccent.cgColor
 
         let appLabel = primary.targetApp.isEmpty ? L("Desktop", "桌面") : primary.targetApp
-        badgeLabel.stringValue = "\(modeText) · \(appLabel)"
+        badgeLabel.stringValue = appLabel
 
         if primary.estSec > 0 {
             if primary.remainingSec >= 0 {
@@ -1586,7 +1627,7 @@ class HUDWindowController: NSObject {
                     "+\(Int(ceil(-primary.remainingSec)))s",
                     "超时 +\(Int(ceil(-primary.remainingSec)))s"
                 )
-                timerLabel.textColor = NSColor(srgbRed: 0.86, green: 0.42, blue: 1.0, alpha: 1.0)
+                timerLabel.textColor = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.30, alpha: 1.0)
             }
         } else {
             timerLabel.stringValue = "\(Int(primary.elapsedSec))s"
@@ -2427,6 +2468,187 @@ final class LocalHTTPServer {
     }
 }
 
+// MARK: - Self-Update Manager (Detached launchd job for safe one-click Git pull + rebuild + restart)
+
+struct UpdateCheckResult {
+    let ok: Bool
+    let fetchOK: Bool
+    let localSHA: String
+    let remoteSHA: String
+    let buildSHA: String
+    let behind: Int
+    let ahead: Int
+    let dirty: Bool
+    let needsUpdate: Bool
+    let remoteSubject: String
+    let error: String?
+}
+
+final class UpdateManager {
+    static let shared = UpdateManager()
+
+    var buildCommit: String {
+        (Bundle.main.object(forInfoDictionaryKey: "AgentWingBuildCommit") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "dev"
+    }
+
+    func resolveRepoRoot() -> String? {
+        let fm = FileManager.default
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "AgentWingRepoPath") as? String,
+           !configured.isEmpty,
+           fm.fileExists(atPath: (configured as NSString).appendingPathComponent("update.sh")) {
+            return configured
+        }
+        let cliPath = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/agent-wing")
+        if let dest = try? fm.destinationOfSymbolicLink(atPath: cliPath) {
+            let parent = (dest as NSString).deletingLastPathComponent
+            if fm.fileExists(atPath: (parent as NSString).appendingPathComponent("update.sh")) {
+                return parent
+            }
+        }
+        return nil
+    }
+
+    private func defaultEnv() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let basePath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        if let existing = env["PATH"], !existing.isEmpty {
+            env["PATH"] = "\(basePath):\(existing)"
+        } else {
+            env["PATH"] = basePath
+        }
+        env["HOME"] = NSHomeDirectory()
+        return env
+    }
+
+    func checkForUpdates(completion: @escaping (UpdateCheckResult) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = self.checkForUpdatesSync()
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func checkForUpdatesSync() -> UpdateCheckResult {
+        guard let repo = resolveRepoRoot() else {
+            return UpdateCheckResult(
+                ok: false, fetchOK: false, localSHA: buildCommit, remoteSHA: buildCommit,
+                buildSHA: buildCommit, behind: 0, ahead: 0, dirty: false, needsUpdate: false,
+                remoteSubject: "", error: L("Source repository not found.", "未找到本地源码仓库路径。")
+            )
+        }
+        let script = (repo as NSString).appendingPathComponent("update.sh")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [script, "--check"]
+        proc.environment = defaultEnv()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return UpdateCheckResult(
+                ok: false, fetchOK: false, localSHA: buildCommit, remoteSHA: buildCommit,
+                buildSHA: buildCommit, behind: 0, ahead: 0, dirty: false, needsUpdate: false,
+                remoteSubject: "", error: error.localizedDescription
+            )
+        }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (obj["ok"] as? Bool) == true else {
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return UpdateCheckResult(
+                ok: false, fetchOK: false, localSHA: buildCommit, remoteSHA: buildCommit,
+                buildSHA: buildCommit, behind: 0, ahead: 0, dirty: false, needsUpdate: false,
+                remoteSubject: "", error: errText.isEmpty ? L("Update check failed.", "检查更新失败。") : errText
+            )
+        }
+        return UpdateCheckResult(
+            ok: true,
+            fetchOK: (obj["fetch_ok"] as? Bool) ?? true,
+            localSHA: (obj["local_sha"] as? String) ?? buildCommit,
+            remoteSHA: (obj["remote_sha"] as? String) ?? buildCommit,
+            buildSHA: (obj["build_sha"] as? String) ?? buildCommit,
+            behind: (obj["behind"] as? NSNumber)?.intValue ?? 0,
+            ahead: (obj["ahead"] as? NSNumber)?.intValue ?? 0,
+            dirty: (obj["dirty"] as? Bool) ?? false,
+            needsUpdate: (obj["needs_update"] as? Bool) ?? false,
+            remoteSubject: (obj["remote_subject"] as? String) ?? "",
+            error: nil
+        )
+    }
+
+    /// Launch update.sh in an independent one-shot LaunchAgent job (`io.agentwing.updater`)
+    /// so `launchctl bootout io.agentwing.app` during reinstall never terminates the updater.
+    func triggerOneClickUpdate(force: Bool = true) -> (ok: Bool, message: String) {
+        guard let repo = resolveRepoRoot() else {
+            return (false, L("Source repository not found.", "未找到本地源码仓库路径。"))
+        }
+        let script = (repo as NSString).appendingPathComponent("update.sh")
+        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AgentWing", isDirectory: true)
+        try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        let plistURL = supportDir.appendingPathComponent("io.agentwing.updater.plist")
+        let uid = getuid()
+        let argsXML = force
+            ? "<string>/bin/bash</string><string>\(script)</string><string>--force</string>"
+            : "<string>/bin/bash</string><string>\(script)</string>"
+        let plistContent = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>Label</key><string>io.agentwing.updater</string>
+          <key>ProgramArguments</key>
+          <array>\(argsXML)</array>
+          <key>EnvironmentVariables</key>
+          <dict>
+            <key>HOME</key><string>\(NSHomeDirectory())</string>
+            <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+          </dict>
+          <key>RunAtLoad</key><true/>
+          <key>KeepAlive</key><false/>
+          <key>StandardOutPath</key><string>/tmp/agent-wing-update.log</string>
+          <key>StandardErrorPath</key><string>/tmp/agent-wing-update.log</string>
+        </dict>
+        </plist>
+        """
+        do {
+            try plistContent.write(to: plistURL, atomically: true, encoding: .utf8)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+
+        let bootout = Process()
+        bootout.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        bootout.arguments = ["bootout", "gui/\(uid)/io.agentwing.updater"]
+        bootout.standardOutput = Pipe()
+        bootout.standardError = Pipe()
+        try? bootout.run()
+        bootout.waitUntilExit()
+
+        let bootstrap = Process()
+        bootstrap.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        bootstrap.arguments = ["bootstrap", "gui/\(uid)", plistURL.path]
+        let errPipe = Pipe()
+        bootstrap.standardOutput = Pipe()
+        bootstrap.standardError = errPipe
+        do {
+            try bootstrap.run()
+            bootstrap.waitUntilExit()
+            if bootstrap.terminationStatus == 0 {
+                return (true, L("Updating in background — Agent Wing will restart automatically.", "正在后台拉取并重编，几秒后将自动重启…"))
+            }
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (false, errText.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+}
+
 // MARK: - Native Settings Window Controller (Live Language Switch + Preferences)
 
 struct SettingsSnapshot {
@@ -2457,6 +2679,10 @@ final class SettingsWindowController: NSObject {
     private var menuBarIconCheck: NSButton?
     private var dockIconCheck: NSButton?
     private var menuBarHintLabel: NSTextField?
+    private var updateStatusLabel: NSTextField?
+    private var checkUpdateBtn: NSButton?
+    private var updateNowBtn: NSButton?
+    private var isUpdating = false
 
     var snapshotProvider: (() -> SettingsSnapshot)?
     var onLanguageChanged: ((AppLanguage) -> Void)?
@@ -2541,7 +2767,7 @@ final class SettingsWindowController: NSObject {
     private func buildWindow() {
         let snap = snapshotProvider?() ?? SettingsSnapshot(
             language: LocalizationManager.shared.language,
-            hudOpacity: 0.25,
+            hudOpacity: 0.72,
             popupAllModes: true,
             muted: false,
             excludeFromCapture: false,
@@ -2555,7 +2781,7 @@ final class SettingsWindowController: NSObject {
         )
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 496, height: 654),
+            contentRect: NSRect(x: 0, y: 0, width: 496, height: 742),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -2577,9 +2803,10 @@ final class SettingsWindowController: NSObject {
         brandLabel.font = NSFont.systemFont(ofSize: 20, weight: .bold)
         brandLabel.textColor = .labelColor
 
+        let shaTag = UpdateManager.shared.buildCommit
         let verLabel = NSTextField(labelWithString: L(
-            "Virtual display & HUD for macOS · v1.0.0",
-            "macOS 虚拟副屏与悬浮提示 · v1.0.0"
+            "Virtual display & HUD for macOS · v1.0.0 (\(shaTag))",
+            "macOS 虚拟副屏与悬浮提示 · v1.0.0 (\(shaTag))"
         ))
         verLabel.translatesAutoresizingMaskIntoConstraints = false
         verLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
@@ -2750,6 +2977,32 @@ final class SettingsWindowController: NSObject {
         mbHint.isHidden = !snap.menuBarHiddenBySystem
         self.menuBarHintLabel = mbHint
 
+        let div5 = makeDivider()
+        let updSec = makeSectionTitle(L("Software Update", "软件更新"))
+        let updStatus = NSTextField(labelWithString: L(
+            "Current build: v1.0.0 (\(shaTag)) · Pulls latest GitHub main & rebuilds",
+            "当前构建：v1.0.0 (\(shaTag)) · 自动拉取 GitHub 最新版并保留签名重编"
+        ))
+        updStatus.translatesAutoresizingMaskIntoConstraints = false
+        updStatus.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        updStatus.textColor = .secondaryLabelColor
+        updStatus.lineBreakMode = .byTruncatingTail
+        updStatus.maximumNumberOfLines = 1
+        self.updateStatusLabel = updStatus
+
+        let chkBtn = NSButton(title: L("Check for Updates", "检查更新"), target: self, action: #selector(onCheckUpdates))
+        chkBtn.translatesAutoresizingMaskIntoConstraints = false
+        chkBtn.bezelStyle = .rounded
+        chkBtn.controlSize = .small
+        self.checkUpdateBtn = chkBtn
+
+        let nowBtn = NSButton(title: L("Update Now", "一键更新"), target: self, action: #selector(onUpdateNow))
+        nowBtn.translatesAutoresizingMaskIntoConstraints = false
+        nowBtn.bezelStyle = .rounded
+        nowBtn.controlSize = .small
+        nowBtn.bezelColor = .controlAccentColor
+        self.updateNowBtn = nowBtn
+
         let apiFooter = NSTextField(labelWithString: "127.0.0.1:\(snap.port)")
         apiFooter.translatesAutoresizingMaskIntoConstraints = false
         apiFooter.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -2765,7 +3018,9 @@ final class SettingsWindowController: NSObject {
             langSec, seg, langDesc, div2,
             hudSec, opLabel, opVal, opSlider, cbAll, cbMute, cbHideShare, div3,
             vdSec, cbPark, cbReturn, cbMenuBar, cbDock, div4,
-            permSec, permStatus, axBtn, scBtn, mbBtn, mbHint, apiFooter, closeBtn,
+            permSec, permStatus, axBtn, scBtn, mbBtn, mbHint,
+            div5, updSec, updStatus, chkBtn, nowBtn,
+            apiFooter, closeBtn,
         ] {
             root.addSubview(v)
         }
@@ -2873,6 +3128,23 @@ final class SettingsWindowController: NSObject {
             mbHint.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
             mbHint.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
 
+            div5.topAnchor.constraint(equalTo: mbHint.bottomAnchor, constant: 10),
+            div5.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            div5.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+            updSec.topAnchor.constraint(equalTo: div5.bottomAnchor, constant: 10),
+            updSec.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            updStatus.topAnchor.constraint(equalTo: updSec.bottomAnchor, constant: 6),
+            updStatus.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            updStatus.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+
+            chkBtn.topAnchor.constraint(equalTo: updStatus.bottomAnchor, constant: 8),
+            chkBtn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            nowBtn.centerYAnchor.constraint(equalTo: chkBtn.centerYAnchor),
+            nowBtn.leadingAnchor.constraint(equalTo: chkBtn.trailingAnchor, constant: 8),
+
             apiFooter.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
             apiFooter.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
 
@@ -2950,6 +3222,66 @@ final class SettingsWindowController: NSObject {
         }
     }
 
+    @objc private func onCheckUpdates() {
+        guard !isUpdating else { return }
+        checkUpdateBtn?.isEnabled = false
+        updateStatusLabel?.textColor = .secondaryLabelColor
+        updateStatusLabel?.stringValue = L("Checking GitHub for updates…", "正在检查 GitHub 最新版本…")
+        UpdateManager.shared.checkForUpdates { [weak self] res in
+            guard let self = self else { return }
+            self.checkUpdateBtn?.isEnabled = true
+            if !res.ok {
+                self.updateStatusLabel?.textColor = .systemOrange
+                self.updateStatusLabel?.stringValue = res.error ?? L("Update check failed.", "检查更新失败。")
+                return
+            }
+            if res.behind > 0 {
+                self.updateStatusLabel?.textColor = .systemBlue
+                self.updateStatusLabel?.stringValue = L(
+                    "\(res.behind) new commit(s) available (\(res.remoteSHA)): \(res.remoteSubject)",
+                    "发现 \(res.behind) 个新提交（\(res.remoteSHA)）：\(res.remoteSubject)"
+                )
+            } else if res.dirty || res.buildSHA != res.localSHA {
+                self.updateStatusLabel?.textColor = .systemBlue
+                self.updateStatusLabel?.stringValue = L(
+                    "Local edits ready to rebuild (\(res.localSHA)). Click Update Now.",
+                    "检测到本地新改动待重编（\(res.localSHA)），可点「一键更新」。"
+                )
+            } else {
+                self.updateStatusLabel?.textColor = .systemGreen
+                self.updateStatusLabel?.stringValue = L(
+                    "Up to date (v1.0.0 · \(res.localSHA)).",
+                    "已是最新版本（v1.0.0 · \(res.localSHA)）。"
+                )
+            }
+        }
+    }
+
+    @objc private func onUpdateNow() {
+        guard !isUpdating else { return }
+        isUpdating = true
+        checkUpdateBtn?.isEnabled = false
+        updateNowBtn?.isEnabled = false
+        updateStatusLabel?.textColor = .systemBlue
+        updateStatusLabel?.stringValue = L(
+            "Pulling & rebuilding in background… Agent Wing will restart automatically.",
+            "正在后台拉取并重编，约 10 秒后将自动重启…"
+        )
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = UpdateManager.shared.triggerOneClickUpdate(force: true)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if !res.ok {
+                    self.isUpdating = false
+                    self.checkUpdateBtn?.isEnabled = true
+                    self.updateNowBtn?.isEnabled = true
+                    self.updateStatusLabel?.textColor = .systemRed
+                    self.updateStatusLabel?.stringValue = L("Update failed: \(res.message)", "更新启动失败：\(res.message)")
+                }
+            }
+        }
+    }
+
     @objc private func onClose() { window?.orderOut(nil) }
 }
 
@@ -2979,7 +3311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var muted: Bool = false
     private var popupAllModes: Bool = true
     private var excludeFromCapture: Bool = false
-    private var hudOpacity: Double = 0.25
+    private var hudOpacity: Double = 0.72
     private var opacityValueLabel: NSTextField?
     private var hideUntil: Double = 0.0
     private let stateLock = NSLock()
@@ -3023,7 +3355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let savedOp = UserDefaults.standard.object(forKey: "hudOpacity") as? Double
-        hudOpacity = min(1.0, max(0.15, savedOp ?? 0.25))
+        hudOpacity = min(1.0, max(0.15, savedOp ?? 0.72))
         if UserDefaults.standard.object(forKey: "autoParkEnabled") != nil {
             autoParkEnabled = UserDefaults.standard.bool(forKey: "autoParkEnabled")
         } else {
@@ -3034,11 +3366,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             autoReturnEnabled = false
         }
+        if UserDefaults.standard.object(forKey: "hudMuted") != nil {
+            muted = UserDefaults.standard.bool(forKey: "hudMuted")
+        }
+        if UserDefaults.standard.object(forKey: "popupAllModes") != nil {
+            popupAllModes = UserDefaults.standard.bool(forKey: "popupAllModes")
+        }
+        if UserDefaults.standard.object(forKey: "excludeFromCapture") != nil {
+            excludeFromCapture = UserDefaults.standard.bool(forKey: "excludeFromCapture")
+        }
         hudController = HUDWindowController(initialOpacity: hudOpacity)
+        hudController.setExcludeFromCapture(excludeFromCapture)
 
         settingsWindowController.snapshotProvider = { [weak self] in
             guard let self = self else {
-                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showMenuBarIcon: true, showDockIcon: true, menuBarHiddenBySystem: false, stageActive: false, port: 18765)
+                return SettingsSnapshot(language: .auto, hudOpacity: 0.72, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showMenuBarIcon: true, showDockIcon: true, menuBarHiddenBySystem: false, stageActive: false, port: 18765)
             }
             let hiddenBySys = self.isMenuBarIconHiddenBySystem()
             self.stateLock.lock()
@@ -3072,16 +3414,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindowController.onPopupAllChanged = { [weak self] on in
             guard let self = self else { return }
             self.stateLock.lock(); self.popupAllModes = on; self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "popupAllModes")
             self.triggerUIRefresh()
         }
         settingsWindowController.onMutedChanged = { [weak self] on in
             guard let self = self else { return }
             self.stateLock.lock(); self.muted = on; self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "hudMuted")
             self.triggerUIRefresh()
         }
         settingsWindowController.onExcludeCaptureChanged = { [weak self] on in
             guard let self = self else { return }
             self.stateLock.lock(); self.excludeFromCapture = on; self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "excludeFromCapture")
             self.hudController.setExcludeFromCapture(on)
         }
         settingsWindowController.onAutoParkChanged = { [weak self] on in
@@ -3382,9 +3727,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func makeStarIcon(color: NSColor?, muted: Bool) -> NSImage? {
         let symbolName = (color == nil && muted) ? "sparkles.rectangle.stack" : "sparkles"
         guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Agent Wing") else { return nil }
-        if let glowColor = color, !muted {
+        // Always color the menu bar icon when an agent task is active, including when floating HUD is muted
+        // ("Hide floating HUD (menu bar icon only)").
+        if let glowColor = color {
             let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [glowColor, glowColor.withAlphaComponent(0.95)]))
+                .applying(NSImage.SymbolConfiguration(paletteColors: [glowColor, glowColor]))
             if let colored = base.withSymbolConfiguration(cfg) {
                 colored.isTemplate = false
                 return colored
@@ -3407,26 +3754,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudController.update(visibleLeases: popupCandidates, muted: muted, temporarilyHidden: tempHidden, anchorFrame: anchorFrame)
 
         guard let btn = statusItem?.button else { return }
-        if let primary = popupCandidates.first {
+        if let primary = sorted.first {
             let starColor: NSColor
             if primary.estSec > 0 && primary.remainingSec < 0 {
-                starColor = NSColor(srgbRed: 0.82, green: 0.26, blue: 1.0, alpha: 1.0)
+                starColor = NSColor(srgbRed: 0.78, green: 0.36, blue: 1.0, alpha: 1.0)
             } else {
                 switch primary.mode {
-                case .foreground: starColor = NSColor(srgbRed: 0.95, green: 0.16, blue: 0.34, alpha: 1.0)
-                case .vdisplay: starColor = NSColor(srgbRed: 0.20, green: 0.68, blue: 1.0, alpha: 1.0)
-                case .background: starColor = NSColor(srgbRed: 0.18, green: 0.85, blue: 0.78, alpha: 1.0)
+                case .foreground: starColor = NSColor(srgbRed: 0.98, green: 0.20, blue: 0.38, alpha: 1.0)
+                case .vdisplay: starColor = NSColor(srgbRed: 0.16, green: 0.66, blue: 1.0, alpha: 1.0)
+                case .background: starColor = NSColor(srgbRed: 0.14, green: 0.84, blue: 0.76, alpha: 1.0)
                 }
             }
             btn.image = makeStarIcon(color: starColor, muted: muted)
+            btn.contentTintColor = starColor
             btn.title = ""
             let appLabel = primary.targetApp.isEmpty ? L("Desktop", "电脑") : primary.targetApp
-            btn.toolTip = "[\(primary.mode.displayLabel)] \(appLabel): \(primary.title)"
+            let muteTag = muted ? L(" (HUD Hidden)", "（已隐藏浮窗）") : ""
+            btn.toolTip = "[\(primary.mode.displayLabel)] \(appLabel): \(primary.title)\(muteTag)"
         } else {
             btn.image = makeStarIcon(color: nil, muted: muted)
+            btn.contentTintColor = nil
             btn.title = ""
             btn.toolTip = muted
-                ? L("Agent Wing (HUD Muted)", "代理之翼（浮窗已静音）")
+                ? L("Agent Wing (HUD Hidden)", "代理之翼（仅菜单栏变色）")
                 : L("Agent Wing (Idle)", "代理之翼（空闲）")
         }
     }
@@ -3511,6 +3861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "app": appBrandName,
                 "language": LocalizationManager.shared.language.rawValue,
                 "version": "1.0.0",
+                "build_commit": UpdateManager.shared.buildCommit,
                 "port": Int(listenPort),
                 "pid": ProcessInfo.processInfo.processIdentifier,
                 "active": count,
@@ -3567,6 +3918,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if method == "POST" && path == "/settings/open" {
             DispatchQueue.main.async { [weak self] in self?.settingsWindowController.showWindow() }
             return (200, jsonBytes(["ok": true]))
+        }
+
+        if method == "POST" && path == "/update/check" {
+            let res = UpdateManager.shared.checkForUpdatesSync()
+            return (200, jsonBytes([
+                "ok": res.ok,
+                "fetch_ok": res.fetchOK,
+                "local_sha": res.localSHA,
+                "remote_sha": res.remoteSHA,
+                "build_sha": res.buildSHA,
+                "behind": res.behind,
+                "ahead": res.ahead,
+                "dirty": res.dirty,
+                "needs_update": res.needsUpdate,
+                "remote_subject": res.remoteSubject,
+                "error": res.error as Any,
+            ]))
+        }
+
+        if method == "POST" && path == "/update/run" {
+            let obj = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let force = (obj["force"] as? Bool) ?? true
+            let res = UpdateManager.shared.triggerOneClickUpdate(force: force)
+            return (res.ok ? 200 : 500, jsonBytes(["ok": res.ok, "message": res.message]))
         }
 
         if method == "POST" && path == "/language" {
@@ -3804,9 +4179,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stateLock.unlock()
 
             var parked = false
-            if en && autoMove && windowManager.isStageActive && appName.caseInsensitiveCompare("Google Chrome") != .orderedSame {
+            if en && autoMove && appName.caseInsensitiveCompare("Google Chrome") != .orderedSame {
                 var vdb: CGRect? = nil
-                DispatchQueue.main.sync { [weak self] in vdb = self?.vdisplayManager.activeDisplayBounds() }
+                var createdNow = false
+                DispatchQueue.main.sync { [weak self] in
+                    guard let self = self else { return }
+                    if self.vdisplayManager.activeDisplayID == nil {
+                        if self.vdisplayManager.create() != nil {
+                            createdNow = true
+                        }
+                    }
+                    if self.vdisplayManager.activeDisplayID != nil {
+                        if !self.windowManager.isStageActive {
+                            self.windowManager.setStageActive(true)
+                        }
+                        vdb = self.vdisplayManager.activeDisplayBounds()
+                    }
+                }
+                if createdNow {
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
                 if let bounds = vdb {
                     let r = windowManager.moveAppToVirtualDisplay(appName: appName, vdBounds: bounds, pin: false)
                     parked = r.ok
@@ -3878,6 +4270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 stateLock.lock()
                 muted = m
                 stateLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    UserDefaults.standard.set(m, forKey: "hudMuted")
+                    self?.settingsWindowController.syncIfVisible()
+                }
                 triggerUIRefresh()
                 return (200, jsonBytes(["ok": true, "muted": m]))
             }
@@ -4131,9 +4527,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let opPresetsMenu = NSMenu()
         let presets: [(String, Int)] = [
             (L("15% · Minimal", "15% · 极透"), 15),
-            (L("25% · Default", "25% · 轻透"), 25),
-            (L("50% · Medium", "50% · 适中"), 50),
-            (L("75% · Frosted", "75% · 磨砂"), 75),
+            (L("35% · Light", "35% · 轻透"), 35),
+            (L("55% · Medium", "55% · 适中"), 55),
+            (L("72% · Frosted (Default)", "72% · 深磨砂（默认）"), 72),
             (L("95% · Solid", "95% · 实色"), 95),
         ]
         for (label, pct) in presets {
@@ -4281,12 +4677,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openHistoryWindow() { historyWindowController.showWindow() }
 
     @objc private func togglePopupAll() {
-        stateLock.lock(); popupAllModes.toggle(); stateLock.unlock()
+        stateLock.lock(); popupAllModes.toggle(); let val = popupAllModes; stateLock.unlock()
+        UserDefaults.standard.set(val, forKey: "popupAllModes")
+        settingsWindowController.syncIfVisible()
         triggerUIRefresh()
     }
 
     @objc private func toggleMute() {
-        stateLock.lock(); muted.toggle(); stateLock.unlock()
+        stateLock.lock(); muted.toggle(); let val = muted; stateLock.unlock()
+        UserDefaults.standard.set(val, forKey: "hudMuted")
+        settingsWindowController.syncIfVisible()
         triggerUIRefresh()
     }
 
@@ -4312,6 +4712,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleExcludeCapture() {
         stateLock.lock(); excludeFromCapture.toggle(); let val = excludeFromCapture; stateLock.unlock()
+        UserDefaults.standard.set(val, forKey: "excludeFromCapture")
+        settingsWindowController.syncIfVisible()
         hudController.setExcludeFromCapture(val)
     }
 

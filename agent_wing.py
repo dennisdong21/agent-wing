@@ -244,6 +244,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_demo = sub.add_parser("demo", help="Run an 8-second live HUD showcase")
     p_demo.add_argument("--mode", choices=["vdisplay", "foreground", "background"], default="vdisplay")
 
+    p_su = sub.add_parser("self-update", help="Check for updates or run one-click Git pull + rebuild + restart")
+    p_su.add_argument("--check", action="store_true", help="Only check remote status without rebuilding")
+    p_su.add_argument("--no-force", action="store_true", help="Skip rebuild if already up to date")
+
     p_vd = sub.add_parser("stage", help="Control the 2x HiDPI Virtual Wing stage")
     vd_sub = p_vd.add_subparsers(dest="stage_cmd", required=True)
     vd_sub.add_parser("on", help="Create 2x HiDPI virtual display + Standby Chrome window")
@@ -293,6 +297,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.cmd == "settings":
         _, data = _req("POST", "/settings/open", {})
+        _print_json(data)
+        return 0
+    if args.cmd == "self-update":
+        if args.check:
+            _, data = _req("POST", "/update/check", {}, timeout=20.0)
+        else:
+            _, data = _req("POST", "/update/run", {"force": not args.no_force}, timeout=10.0)
         _print_json(data)
         return 0
     if args.cmd == "lang":

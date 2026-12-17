@@ -16,7 +16,7 @@ bash "$ROOT/build.sh"
 
 echo "[Agent Wing] Step 2/3: Installing CLI to $BIN_DIR/agent-wing..."
 mkdir -p "$BIN_DIR"
-chmod +x "$ROOT/agent_wing.py" "$ROOT/integrations/agent_wing_hook.py"
+chmod +x "$ROOT/agent_wing.py" "$ROOT/integrations/agent_wing_hook.py" "$ROOT/update.sh"
 ln -sf "$ROOT/agent_wing.py" "$BIN_DIR/agent-wing"
 
 echo "[Agent Wing] Step 3/3: Registering LaunchAgent..."

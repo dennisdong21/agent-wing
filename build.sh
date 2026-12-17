@@ -6,8 +6,9 @@ APP="${AGENT_WING_APP_OUT:-/Applications/Agent Wing.app}"
 BIN="$APP/Contents/MacOS/AgentWing"
 MACOS_MIN="${AGENT_WING_MACOS_MIN:-13.0}"
 ARCH="$(uname -m)"
+GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)"
 
-echo "[Agent Wing] Building for ${ARCH}-apple-macosx${MACOS_MIN}..."
+echo "[Agent Wing] Building for ${ARCH}-apple-macosx${MACOS_MIN} (${GIT_SHA})..."
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 if [[ -f "$ROOT/assets/AppIcon.icns" ]]; then
@@ -28,6 +29,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>AgentWingBuildCommit</key><string>${GIT_SHA}</string>
+  <key>AgentWingRepoPath</key><string>${ROOT}</string>
   <key>LSMinimumSystemVersion</key><string>${MACOS_MIN}</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSScreenCaptureUsageDescription</key><string>Agent Wing uses Screen Recording to render the crisp 2x Retina live preview of your AI Agent virtual display.</string>
@@ -56,7 +59,7 @@ swiftc -O \
 # Select a stable signing identity by SHA-1 hash so macOS preserves Screen Recording & Accessibility TCC grants
 SIGN_ID="${AGENT_WING_SIGN_ID:-}"
 if [[ -z "$SIGN_ID" ]]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application|Apple Development/{print $2; exit}' || true)"
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk '(/Developer ID Application|Apple Development/) && !/REVOKED/{print $2; exit}' || true)"
 fi
 
 if [[ -n "$SIGN_ID" ]]; then
