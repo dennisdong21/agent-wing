@@ -10,6 +10,9 @@ PORT="${AGENT_WING_PORT:-18765}"
 echo "[Agent Wing] Step 1/3: Building Agent Wing.app..."
 bash "$ROOT/build.sh"
 
+# Register bundle with LaunchServices so macOS 26+ ControlCenter recognizes the status bar item cleanly
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
+
 echo "[Agent Wing] Step 2/3: Installing CLI to $BIN_DIR/agent-wing..."
 mkdir -p "$BIN_DIR"
 chmod +x "$ROOT/agent_wing.py" "$ROOT/integrations/agent_wing_hook.py"

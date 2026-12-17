@@ -2439,6 +2439,7 @@ struct SettingsSnapshot {
     let autoReturnEnabled: Bool
     let showMenuBarIcon: Bool
     let showDockIcon: Bool
+    let menuBarHiddenBySystem: Bool
     let stageActive: Bool
     let port: UInt16
 }
@@ -2455,6 +2456,7 @@ final class SettingsWindowController: NSObject {
     private var autoReturnCheck: NSButton?
     private var menuBarIconCheck: NSButton?
     private var dockIconCheck: NSButton?
+    private var menuBarHintLabel: NSTextField?
 
     var snapshotProvider: (() -> SettingsSnapshot)?
     var onLanguageChanged: ((AppLanguage) -> Void)?
@@ -2518,6 +2520,7 @@ final class SettingsWindowController: NSObject {
         autoReturnCheck?.state = snap.autoReturnEnabled ? .on : .off
         menuBarIconCheck?.state = snap.showMenuBarIcon ? .on : .off
         dockIconCheck?.state = snap.showDockIcon ? .on : .off
+        menuBarHintLabel?.isHidden = !snap.menuBarHiddenBySystem
     }
 
     private func makeSectionTitle(_ text: String) -> NSTextField {
@@ -2546,12 +2549,13 @@ final class SettingsWindowController: NSObject {
             autoReturnEnabled: false,
             showMenuBarIcon: true,
             showDockIcon: true,
+            menuBarHiddenBySystem: false,
             stageActive: false,
             port: 18765
         )
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 496, height: 632),
+            contentRect: NSRect(x: 0, y: 0, width: 496, height: 654),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -2736,6 +2740,16 @@ final class SettingsWindowController: NSObject {
         mbBtn.bezelStyle = .rounded
         mbBtn.controlSize = .small
 
+        let mbHint = NSTextField(labelWithString: L(
+            "Hidden by macOS Menu Bar settings: click “Menu Bar…” above to enable Agent Wing.",
+            "检测到系统菜单栏已隐藏本图标，请点上方「菜单栏显示…」打开「Agent Wing」开关。"
+        ))
+        mbHint.translatesAutoresizingMaskIntoConstraints = false
+        mbHint.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        mbHint.textColor = .systemOrange
+        mbHint.isHidden = !snap.menuBarHiddenBySystem
+        self.menuBarHintLabel = mbHint
+
         let apiFooter = NSTextField(labelWithString: "127.0.0.1:\(snap.port)")
         apiFooter.translatesAutoresizingMaskIntoConstraints = false
         apiFooter.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -2751,7 +2765,7 @@ final class SettingsWindowController: NSObject {
             langSec, seg, langDesc, div2,
             hudSec, opLabel, opVal, opSlider, cbAll, cbMute, cbHideShare, div3,
             vdSec, cbPark, cbReturn, cbMenuBar, cbDock, div4,
-            permSec, permStatus, axBtn, scBtn, mbBtn, apiFooter, closeBtn,
+            permSec, permStatus, axBtn, scBtn, mbBtn, mbHint, apiFooter, closeBtn,
         ] {
             root.addSubview(v)
         }
@@ -2854,6 +2868,10 @@ final class SettingsWindowController: NSObject {
 
             mbBtn.centerYAnchor.constraint(equalTo: axBtn.centerYAnchor),
             mbBtn.leadingAnchor.constraint(equalTo: scBtn.trailingAnchor, constant: 8),
+
+            mbHint.topAnchor.constraint(equalTo: axBtn.bottomAnchor, constant: 7),
+            mbHint.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            mbHint.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
 
             apiFooter.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
             apiFooter.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
@@ -3020,8 +3038,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         settingsWindowController.snapshotProvider = { [weak self] in
             guard let self = self else {
-                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showMenuBarIcon: true, showDockIcon: true, stageActive: false, port: 18765)
+                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showMenuBarIcon: true, showDockIcon: true, menuBarHiddenBySystem: false, stageActive: false, port: 18765)
             }
+            let hiddenBySys = self.isMenuBarIconHiddenBySystem()
             self.stateLock.lock()
             let snap = SettingsSnapshot(
                 language: LocalizationManager.shared.language,
@@ -3033,6 +3052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 autoReturnEnabled: self.autoReturnEnabled,
                 showMenuBarIcon: self.showMenuBarIcon,
                 showDockIcon: self.showDockIcon,
+                menuBarHiddenBySystem: hiddenBySys,
                 stageActive: self.windowManager.isStageActive,
                 port: self.listenPort
             )
@@ -3155,14 +3175,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func isMenuBarIconHiddenBySystem() -> Bool {
+        guard showMenuBarIcon else { return false }
+        let check = { [weak self] () -> Bool in
+            guard let self = self, let btnWin = self.statusItem?.button?.window else { return true }
+            if btnWin.screen == nil { return true }
+            let f = btnWin.frame
+            if f.minY < 0 || f.height <= 0 { return true }
+            return false
+        }
+        if Thread.isMainThread { return check() }
+        return DispatchQueue.main.sync(execute: check)
+    }
+
     private func applyMenuBarIconVisibility(_ visible: Bool) {
         if visible {
             if statusItem == nil {
                 let posKey = "NSStatusItem Preferred Position Item-0"
                 if UserDefaults.standard.object(forKey: posKey) == nil {
-                    UserDefaults.standard.set(90.0, forKey: posKey)
+                    UserDefaults.standard.set(110.0, forKey: posKey)
                 }
-                let item = NSStatusBar.system.statusItem(withLength: 22.0)
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
                 item.isVisible = true
                 let menu = NSMenu()
                 menu.delegate = self
@@ -3490,6 +3523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "stage_active": windowManager.isStageActive,
                 "standby_chrome_window_id": windowManager.standbyChromeWindowID as Any,
                 "accessibility_trusted": AXIsProcessTrusted(),
+                "menu_bar_hidden_by_system": isMenuBarIconHiddenBySystem(),
                 "history_count": historyStore.count(),
             ]))
         }
