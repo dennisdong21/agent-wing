@@ -3725,10 +3725,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func makeStarIcon(color: NSColor?, muted: Bool) -> NSImage? {
-        let symbolName = (color == nil && muted) ? "sparkles.rectangle.stack" : "sparkles"
-        guard let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Agent Wing") else { return nil }
-        // Always color the menu bar icon when an agent task is active, including when floating HUD is muted
-        // ("Hide floating HUD (menu bar icon only)").
+        guard let base = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Agent Wing") else { return nil }
+        // Always keep the same sparkles glyph; only change its color when an agent task is active,
+        // including when floating HUD is muted ("Hide floating HUD (menu bar icon only)").
         if let glowColor = color {
             let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)
                 .applying(NSImage.SymbolConfiguration(paletteColors: [glowColor, glowColor]))
