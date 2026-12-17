@@ -103,7 +103,7 @@ def app_hold(app: str, hold_id: Optional[str] = None, ttl_sec: float = 60.0, aut
         "POST",
         "/vdisplay/app-hold",
         {"app": app, "id": hid, "ttl_sec": ttl_sec, "auto_move": auto_move},
-        timeout=4.0,
+        timeout=6.0,
     )
     data.setdefault("id", hid)
     return data

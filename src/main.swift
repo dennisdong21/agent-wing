@@ -7,6 +7,8 @@ import CoreMedia
 import CoreVideo
 import Darwin
 
+private let APP_VERSION = "1.0.1"
+
 // MARK: - Dynamic Localization Manager (Auto / English "Agent Wing" / 简体中文 "代理之翼")
 
 enum AppLanguage: String {
@@ -77,12 +79,20 @@ final class HiDPIVirtualDisplayManager {
     private var virtualDisplay: CGVirtualDisplay?
     private var targetLogicalW: Int = 1440
     private var targetLogicalH: Int = 900
+    var onReconfigured: ((CGRect) -> Void)?
 
     private func onlineDisplays() -> [CGDirectDisplayID] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
         CGGetOnlineDisplayList(16, &ids, &n)
         return Array(ids.prefix(Int(n)))
+    }
+
+    private func isValidVirtualBounds(_ b: CGRect) -> Bool {
+        guard b.width >= 640 && b.height >= 440 else { return false }
+        let mainB = CGDisplayBounds(CGMainDisplayID())
+        let mid = CGPoint(x: b.midX, y: b.midY)
+        return !mainB.contains(mid)
     }
 
     private func primaryLogicalSize() -> (Int, Int) {
@@ -197,10 +207,18 @@ final class HiDPIVirtualDisplayManager {
             RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         }
         _ = applyHiDPIMode(vd.displayID, w: w, h: h)
+        let settleDeadline = Date().addingTimeInterval(0.8)
+        while !isValidVirtualBounds(CGDisplayBounds(vd.displayID)) && Date() < settleDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = applyHiDPIMode(vd.displayID, w: w, h: h)
+        }
         let did = vd.displayID
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self = self, self.virtualDisplay?.displayID == did else { return }
             _ = self.applyHiDPIMode(did, w: self.targetLogicalW, h: self.targetLogicalH)
+            if let bounds = self.activeDisplayBounds() {
+                self.onReconfigured?(bounds)
+            }
         }
         return info()
     }
@@ -214,7 +232,8 @@ final class HiDPIVirtualDisplayManager {
 
     func activeDisplayBounds() -> CGRect? {
         guard let did = activeDisplayID else { return nil }
-        return CGDisplayBounds(did)
+        let b = CGDisplayBounds(did)
+        return isValidVirtualBounds(b) ? b : nil
     }
 
     func remove() -> Bool {
@@ -317,6 +336,13 @@ final class NativeWindowManager {
         }
         saveLocked()
         lock.unlock()
+    }
+
+    var pinnedAppsList: [String] {
+        lock.lock()
+        let list = state.pinnedApps
+        lock.unlock()
+        return list
     }
 
     func listAllNormalWindows() -> [VDisplayWindowInfo] {
@@ -428,6 +454,17 @@ final class NativeWindowManager {
         return (e1 == .success || e2 == .success)
     }
 
+    private func moveAXElement(_ el: AXUIElement, to dest: CGRect, vdBounds: CGRect, maxAttempts: Int = 3) -> Bool {
+        for attempt in 0..<maxAttempts {
+            _ = setAXFrame(el, to: dest)
+            Thread.sleep(forTimeInterval: attempt == 0 ? 0.08 : 0.16)
+            if let after = axFrame(el), isOnVirtualDisplay(after, vdBounds: vdBounds) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func findPIDs(for appName: String) -> [Int32] {
         let needle = appName.lowercased()
         let apps = NSWorkspace.shared.runningApplications
@@ -477,8 +514,8 @@ final class NativeWindowManager {
             lock.unlock()
         }
         let dest = targetRectOnVirtualDisplay(vdBounds, preserving: curFrame)
-        let ok = setAXFrame(el, to: dest)
-        return (ok, ok ? 1 : 0, ok ? nil : "Failed to set AX window frame")
+        let ok = moveAXElement(el, to: dest, vdBounds: vdBounds)
+        return (ok, ok ? 1 : 0, ok ? nil : "Window did not land on virtual display after AX move")
     }
 
     func restoreWindowFromVirtualDisplay(pid: Int32, windowID: Int?, appName: String, vdBounds: CGRect?) -> (ok: Bool, restored: Int) {
@@ -546,13 +583,13 @@ final class NativeWindowManager {
                     lock.unlock()
                 }
                 let dest = targetRectOnVirtualDisplay(vdBounds, preserving: cf)
-                if setAXFrame(el, to: dest) {
+                if moveAXElement(el, to: dest, vdBounds: vdBounds) {
                     moved += 1
                 }
             }
         }
         let ok = (moved + alreadyParked) > 0
-        return (ok, moved, ok ? nil : "No windows moved for '\(appName)'")
+        return (ok, moved, ok ? nil : "Window(s) for '\(appName)' did not land on virtual display")
     }
 
     func restoreAppFromVirtualDisplay(appName: String, vdBounds: CGRect?, forceUnpin: Bool) -> (ok: Bool, restored: Int) {
@@ -2805,8 +2842,8 @@ final class SettingsWindowController: NSObject {
 
         let shaTag = UpdateManager.shared.buildCommit
         let verLabel = NSTextField(labelWithString: L(
-            "Virtual display & HUD for macOS · v1.0.0 (\(shaTag))",
-            "macOS 虚拟副屏与悬浮提示 · v1.0.0 (\(shaTag))"
+            "Virtual display & HUD for macOS · v\(APP_VERSION) (\(shaTag))",
+            "macOS 虚拟副屏与悬浮提示 · v\(APP_VERSION) (\(shaTag))"
         ))
         verLabel.translatesAutoresizingMaskIntoConstraints = false
         verLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
@@ -2980,8 +3017,8 @@ final class SettingsWindowController: NSObject {
         let div5 = makeDivider()
         let updSec = makeSectionTitle(L("Software Update", "软件更新"))
         let updStatus = NSTextField(labelWithString: L(
-            "Current build: v1.0.0 (\(shaTag)) · Pulls latest GitHub main & rebuilds",
-            "当前构建：v1.0.0 (\(shaTag)) · 自动拉取 GitHub 最新版并保留签名重编"
+            "Current build: v\(APP_VERSION) (\(shaTag)) · Pulls latest GitHub main & rebuilds",
+            "当前构建：v\(APP_VERSION) (\(shaTag)) · 自动拉取 GitHub 最新版并保留签名重编"
         ))
         updStatus.translatesAutoresizingMaskIntoConstraints = false
         updStatus.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
@@ -3250,8 +3287,8 @@ final class SettingsWindowController: NSObject {
             } else {
                 self.updateStatusLabel?.textColor = .systemGreen
                 self.updateStatusLabel?.stringValue = L(
-                    "Up to date (v1.0.0 · \(res.localSHA)).",
-                    "已是最新版本（v1.0.0 · \(res.localSHA)）。"
+                    "Up to date (v\(APP_VERSION) · \(res.localSHA)).",
+                    "已是最新版本（v\(APP_VERSION) · \(res.localSHA)）。"
                 )
             }
         }
@@ -3350,6 +3387,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindowController = SettingsWindowController()
         vdisplayManager = HiDPIVirtualDisplayManager()
         windowManager = NativeWindowManager()
+        vdisplayManager.onReconfigured = { [weak self] bounds in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let held = Array(self.appHolds.keys)
+            let en = self.autoParkEnabled
+            self.stateLock.unlock()
+            guard en else { return }
+            var apps = Set(self.windowManager.pinnedAppsList)
+            for a in held { apps.insert(a) }
+            apps.remove("Google Chrome")
+            guard !apps.isEmpty else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                for appName in apps {
+                    _ = self.windowManager.moveAppToVirtualDisplay(appName: appName, vdBounds: bounds, pin: false)
+                }
+            }
+        }
         previewController = VirtualDisplayPreviewWindowController(vdisplayManager: vdisplayManager) { [weak self] in
             self?.stageOffAll()
         }
@@ -3842,6 +3896,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return ["ok": true, "stage_active": false, "restored_windows": restored, "removed_display": removed]
     }
 
+    private func ensureVirtualDisplayReadyBounds() -> CGRect? {
+        var createdNow = false
+        var vdb: CGRect? = nil
+        DispatchQueue.main.sync { [weak self] in
+            guard let self = self else { return }
+            if self.vdisplayManager.activeDisplayID == nil {
+                if self.vdisplayManager.create() != nil {
+                    createdNow = true
+                }
+            }
+            if self.vdisplayManager.activeDisplayID != nil {
+                if !self.windowManager.isStageActive {
+                    self.windowManager.setStageActive(true)
+                }
+                vdb = self.vdisplayManager.activeDisplayBounds()
+            }
+        }
+        if createdNow || vdb == nil {
+            for _ in 0..<6 {
+                Thread.sleep(forTimeInterval: 0.15)
+                DispatchQueue.main.sync { [weak self] in
+                    vdb = self?.vdisplayManager.activeDisplayBounds()
+                }
+                if vdb != nil { break }
+            }
+        }
+        return vdb
+    }
+
     // MARK: - Local HTTP API
 
     private func handleHTTP(method: String, path: String, body: Data) -> (Int, Data) {
@@ -3859,7 +3942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "ok": true,
                 "app": appBrandName,
                 "language": LocalizationManager.shared.language.rawValue,
-                "version": "1.0.0",
+                "version": APP_VERSION,
                 "build_commit": UpdateManager.shared.buildCommit,
                 "port": Int(listenPort),
                 "pid": ProcessInfo.processInfo.processIdentifier,
@@ -4063,14 +4146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return (400, jsonBytes(["ok": false, "error": "missing app"]))
             }
             let pin = (obj["pin"] as? Bool) ?? true
-            var vdb: CGRect? = nil
-            DispatchQueue.main.sync { [weak self] in
-                if self?.vdisplayManager.activeDisplayID == nil {
-                    _ = self?.vdisplayManager.create()
-                }
-                vdb = self?.vdisplayManager.activeDisplayBounds()
-            }
-            guard let bounds = vdb else {
+            guard let bounds = ensureVirtualDisplayReadyBounds() else {
                 return (500, jsonBytes(["ok": false, "error": "Virtual display unavailable"]))
             }
             let r = windowManager.moveAppToVirtualDisplay(appName: appName, vdBounds: bounds, pin: pin)
@@ -4096,14 +4172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let wid = (obj["window_id"] as? NSNumber)?.intValue
             let appName = (obj["app"] as? String) ?? ""
-            var vdb: CGRect? = nil
-            DispatchQueue.main.sync { [weak self] in
-                if self?.vdisplayManager.activeDisplayID == nil {
-                    _ = self?.vdisplayManager.create()
-                }
-                vdb = self?.vdisplayManager.activeDisplayBounds()
-            }
-            guard let bounds = vdb else {
+            guard let bounds = ensureVirtualDisplayReadyBounds() else {
                 return (500, jsonBytes(["ok": false, "error": "Virtual display unavailable"]))
             }
             let r = windowManager.moveWindowToVirtualDisplay(pid: pid, windowID: wid, appName: appName, vdBounds: bounds)
@@ -4179,26 +4248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             var parked = false
             if en && autoMove && appName.caseInsensitiveCompare("Google Chrome") != .orderedSame {
-                var vdb: CGRect? = nil
-                var createdNow = false
-                DispatchQueue.main.sync { [weak self] in
-                    guard let self = self else { return }
-                    if self.vdisplayManager.activeDisplayID == nil {
-                        if self.vdisplayManager.create() != nil {
-                            createdNow = true
-                        }
-                    }
-                    if self.vdisplayManager.activeDisplayID != nil {
-                        if !self.windowManager.isStageActive {
-                            self.windowManager.setStageActive(true)
-                        }
-                        vdb = self.vdisplayManager.activeDisplayBounds()
-                    }
-                }
-                if createdNow {
-                    Thread.sleep(forTimeInterval: 0.25)
-                }
-                if let bounds = vdb {
+                if let bounds = ensureVirtualDisplayReadyBounds() {
                     let r = windowManager.moveAppToVirtualDisplay(appName: appName, vdBounds: bounds, pin: false)
                     parked = r.ok
                 }
