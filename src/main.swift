@@ -663,7 +663,7 @@ final class NativeWindowManager {
 
         // 1. Reuse tracked standby window if still alive
         if let sid = standbyChromeWindowID, let match = chromeWindows.first(where: { $0.windowID == sid }) {
-            if !isOnVirtualDisplay(match.bounds, vdBounds: vdBounds) {
+            if !isOnVirtualDisplay(match.bounds, vdBounds: vdBounds) || match.bounds.width > vdBounds.width + 20 || match.bounds.height > vdBounds.height + 20 {
                 _ = moveWindowToVirtualDisplay(pid: match.pid, windowID: match.windowID, appName: "Google Chrome", vdBounds: vdBounds)
             }
             return ["ok": true, "window_id": sid, "reused": true]
@@ -671,6 +671,9 @@ final class NativeWindowManager {
 
         // 2. Reuse any Chrome window already parked on the virtual display
         if let onVD = chromeWindows.first(where: { isOnVirtualDisplay($0.bounds, vdBounds: vdBounds) }) {
+            if onVD.bounds.width > vdBounds.width + 20 || onVD.bounds.height > vdBounds.height + 20 {
+                _ = moveWindowToVirtualDisplay(pid: onVD.pid, windowID: onVD.windowID, appName: "Google Chrome", vdBounds: vdBounds)
+            }
             lock.lock()
             state.standbyChromeWindowID = onVD.windowID
             saveLocked()
@@ -2434,6 +2437,7 @@ struct SettingsSnapshot {
     let excludeFromCapture: Bool
     let autoParkEnabled: Bool
     let autoReturnEnabled: Bool
+    let showMenuBarIcon: Bool
     let showDockIcon: Bool
     let stageActive: Bool
     let port: UInt16
@@ -2449,6 +2453,7 @@ final class SettingsWindowController: NSObject {
     private var hideShareCheck: NSButton?
     private var autoParkCheck: NSButton?
     private var autoReturnCheck: NSButton?
+    private var menuBarIconCheck: NSButton?
     private var dockIconCheck: NSButton?
 
     var snapshotProvider: (() -> SettingsSnapshot)?
@@ -2459,6 +2464,7 @@ final class SettingsWindowController: NSObject {
     var onExcludeCaptureChanged: ((Bool) -> Void)?
     var onAutoParkChanged: ((Bool) -> Void)?
     var onAutoReturnChanged: ((Bool) -> Void)?
+    var onShowMenuBarIconChanged: ((Bool) -> Void)?
     var onShowDockIconChanged: ((Bool) -> Void)?
     var onOpenPreview: (() -> Void)?
     var onToggleStage: (() -> Void)?
@@ -2510,6 +2516,7 @@ final class SettingsWindowController: NSObject {
         hideShareCheck?.state = snap.excludeFromCapture ? .on : .off
         autoParkCheck?.state = snap.autoParkEnabled ? .on : .off
         autoReturnCheck?.state = snap.autoReturnEnabled ? .on : .off
+        menuBarIconCheck?.state = snap.showMenuBarIcon ? .on : .off
         dockIconCheck?.state = snap.showDockIcon ? .on : .off
     }
 
@@ -2537,13 +2544,14 @@ final class SettingsWindowController: NSObject {
             excludeFromCapture: false,
             autoParkEnabled: true,
             autoReturnEnabled: false,
+            showMenuBarIcon: true,
             showDockIcon: true,
             stageActive: false,
             port: 18765
         )
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 496, height: 604),
+            contentRect: NSRect(x: 0, y: 0, width: 496, height: 632),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -2681,6 +2689,15 @@ final class SettingsWindowController: NSObject {
         cbReturn.state = snap.autoReturnEnabled ? .on : .off
         self.autoReturnCheck = cbReturn
 
+        let cbMenuBar = NSButton(
+            checkboxWithTitle: L("Show icon in menu bar", "在菜单栏显示图标"),
+            target: self,
+            action: #selector(onToggleShowMenuBar(_:))
+        )
+        cbMenuBar.translatesAutoresizingMaskIntoConstraints = false
+        cbMenuBar.state = snap.showMenuBarIcon ? .on : .off
+        self.menuBarIconCheck = cbMenuBar
+
         let cbDock = NSButton(
             checkboxWithTitle: L("Show icon in Dock", "在程序坞（Dock）显示图标"),
             target: self,
@@ -2733,7 +2750,7 @@ final class SettingsWindowController: NSObject {
             iconView, brandLabel, verLabel, previewQuickBtn, stageQuickBtn, histQuickBtn, div1,
             langSec, seg, langDesc, div2,
             hudSec, opLabel, opVal, opSlider, cbAll, cbMute, cbHideShare, div3,
-            vdSec, cbPark, cbReturn, cbDock, div4,
+            vdSec, cbPark, cbReturn, cbMenuBar, cbDock, div4,
             permSec, permStatus, axBtn, scBtn, mbBtn, apiFooter, closeBtn,
         ] {
             root.addSubview(v)
@@ -2813,7 +2830,10 @@ final class SettingsWindowController: NSObject {
             cbReturn.topAnchor.constraint(equalTo: cbPark.bottomAnchor, constant: 8),
             cbReturn.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
 
-            cbDock.topAnchor.constraint(equalTo: cbReturn.bottomAnchor, constant: 8),
+            cbMenuBar.topAnchor.constraint(equalTo: cbReturn.bottomAnchor, constant: 8),
+            cbMenuBar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+
+            cbDock.topAnchor.constraint(equalTo: cbMenuBar.bottomAnchor, constant: 8),
             cbDock.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
 
             div4.topAnchor.constraint(equalTo: cbDock.bottomAnchor, constant: 12),
@@ -2882,6 +2902,10 @@ final class SettingsWindowController: NSObject {
         onAutoReturnChanged?(sender.state == .on)
     }
 
+    @objc private func onToggleShowMenuBar(_ sender: NSButton) {
+        onShowMenuBarIconChanged?(sender.state == .on)
+    }
+
     @objc private func onToggleShowDock(_ sender: NSButton) {
         onShowDockIconChanged?(sender.state == .on)
     }
@@ -2914,7 +2938,7 @@ final class SettingsWindowController: NSObject {
 // MARK: - App Delegate & State Orchestrator
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private var hudController: HUDWindowController!
     private var historyStore: HistoryStore!
     private var historyWindowController: HistoryWindowController!
@@ -2932,6 +2956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingReturns: [String: Double] = [:]         // appName -> returnAt
     private var autoParkEnabled: Bool = true
     private var autoReturnEnabled: Bool = false
+    private var showMenuBarIcon: Bool = true
     private var showDockIcon: Bool = true
     private var muted: Bool = false
     private var popupAllModes: Bool = true
@@ -2954,9 +2979,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if UserDefaults.standard.object(forKey: "showMenuBarIcon") != nil {
+            showMenuBarIcon = UserDefaults.standard.bool(forKey: "showMenuBarIcon")
+        } else {
+            showMenuBarIcon = true
+        }
         if UserDefaults.standard.object(forKey: "showDockIcon") != nil {
             showDockIcon = UserDefaults.standard.bool(forKey: "showDockIcon")
         } else {
+            showDockIcon = true
+        }
+        if !showMenuBarIcon && !showDockIcon {
             showDockIcon = true
         }
         NSApp.setActivationPolicy(showDockIcon ? .regular : .accessory)
@@ -2987,7 +3020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         settingsWindowController.snapshotProvider = { [weak self] in
             guard let self = self else {
-                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showDockIcon: true, stageActive: false, port: 18765)
+                return SettingsSnapshot(language: .auto, hudOpacity: 0.25, popupAllModes: true, muted: false, excludeFromCapture: false, autoParkEnabled: true, autoReturnEnabled: false, showMenuBarIcon: true, showDockIcon: true, stageActive: false, port: 18765)
             }
             self.stateLock.lock()
             let snap = SettingsSnapshot(
@@ -2998,6 +3031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 excludeFromCapture: self.excludeFromCapture,
                 autoParkEnabled: self.autoParkEnabled,
                 autoReturnEnabled: self.autoReturnEnabled,
+                showMenuBarIcon: self.showMenuBarIcon,
                 showDockIcon: self.showDockIcon,
                 stageActive: self.windowManager.isStageActive,
                 port: self.listenPort
@@ -3013,7 +3047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.stateLock.lock(); self.hudOpacity = op; self.stateLock.unlock()
             UserDefaults.standard.set(op, forKey: "hudOpacity")
             self.hudController.setOpacity(op)
-            self.hudController.showOpacityPreview(anchorFrame: self.statusItem.button?.window?.frame)
+            self.hudController.showOpacityPreview(anchorFrame: self.statusItem?.button?.window?.frame)
         }
         settingsWindowController.onPopupAllChanged = { [weak self] on in
             guard let self = self else { return }
@@ -3043,13 +3077,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.stateLock.unlock()
             UserDefaults.standard.set(on, forKey: "autoReturnEnabled")
         }
+        settingsWindowController.onShowMenuBarIconChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            self.showMenuBarIcon = on
+            var forceDock = false
+            if !on && !self.showDockIcon {
+                self.showDockIcon = true
+                forceDock = true
+            }
+            self.stateLock.unlock()
+            UserDefaults.standard.set(on, forKey: "showMenuBarIcon")
+            if forceDock { UserDefaults.standard.set(true, forKey: "showDockIcon") }
+            DispatchQueue.main.async {
+                self.applyMenuBarIconVisibility(on)
+                if forceDock { NSApp.setActivationPolicy(.regular) }
+                self.settingsWindowController.syncIfVisible()
+            }
+        }
         settingsWindowController.onShowDockIconChanged = { [weak self] on in
             guard let self = self else { return }
-            self.stateLock.lock(); self.showDockIcon = on; self.stateLock.unlock()
+            self.stateLock.lock()
+            self.showDockIcon = on
+            var forceMenuBar = false
+            if !on && !self.showMenuBarIcon {
+                self.showMenuBarIcon = true
+                forceMenuBar = true
+            }
+            self.stateLock.unlock()
             UserDefaults.standard.set(on, forKey: "showDockIcon")
+            if forceMenuBar { UserDefaults.standard.set(true, forKey: "showMenuBarIcon") }
             DispatchQueue.main.async {
+                if forceMenuBar { self.applyMenuBarIconVisibility(true) }
                 NSApp.setActivationPolicy(on ? .regular : .accessory)
                 if on { NSApp.activate(ignoringOtherApps: true) }
+                self.settingsWindowController.syncIfVisible()
             }
         }
         settingsWindowController.onOpenPreview = { [weak self] in
@@ -3062,19 +3124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.historyWindowController.showWindow()
         }
 
-        // Place new installs on the right side of the menu bar (near Wi-Fi/Clock, away from MacBook Pro notch overflow).
-        // Respects user's own ⌘-drag position once moved.
-        let posKey = "NSStatusItem Preferred Position Item-0"
-        if UserDefaults.standard.object(forKey: posKey) == nil {
-            UserDefaults.standard.set(90.0, forKey: posKey)
-        }
-        statusItem = NSStatusBar.system.statusItem(withLength: 22.0)
-        statusItem.isVisible = true
-        updateStatusBarUI()
-
-        let menu = NSMenu()
-        menu.delegate = self
-        statusItem.menu = menu
+        applyMenuBarIconVisibility(showMenuBarIcon)
 
         httpServer = LocalHTTPServer(port: listenPort) { [weak self] method, path, body in
             guard let self = self else { return (500, Data("{\"ok\":false}".utf8)) }
@@ -3095,12 +3145,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self = self else { return }
                 _ = self.vdisplayManager.create()
-                if let vdb = self.vdisplayManager.activeDisplayBounds() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                    guard let self = self, let vdb = self.vdisplayManager.activeDisplayBounds() else { return }
                     DispatchQueue.global(qos: .userInitiated).async {
                         _ = self.windowManager.ensureStandbyChromeWindow(vdBounds: vdb)
                     }
                 }
             }
+        }
+    }
+
+    private func applyMenuBarIconVisibility(_ visible: Bool) {
+        if visible {
+            if statusItem == nil {
+                let posKey = "NSStatusItem Preferred Position Item-0"
+                if UserDefaults.standard.object(forKey: posKey) == nil {
+                    UserDefaults.standard.set(90.0, forKey: posKey)
+                }
+                let item = NSStatusBar.system.statusItem(withLength: 22.0)
+                item.isVisible = true
+                let menu = NSMenu()
+                menu.delegate = self
+                item.menu = menu
+                statusItem = item
+            } else {
+                statusItem?.isVisible = true
+            }
+            updateStatusBarUI()
+        } else if let existing = statusItem {
+            NSStatusBar.system.removeStatusItem(existing)
+            statusItem = nil
         }
     }
 
@@ -3296,10 +3370,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let popupCandidates = popupAll ? sorted : sorted.filter { $0.mode == .foreground }
 
-        let anchorFrame = statusItem.button?.window?.frame
+        let anchorFrame = statusItem?.button?.window?.frame
         hudController.update(visibleLeases: popupCandidates, muted: muted, temporarilyHidden: tempHidden, anchorFrame: anchorFrame)
 
-        guard let btn = statusItem.button else { return }
+        guard let btn = statusItem?.button else { return }
         if let primary = popupCandidates.first {
             let starColor: NSColor
             if primary.estSec > 0 && primary.remainingSec < 0 {
@@ -3790,7 +3864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     UserDefaults.standard.set(clamped, forKey: "hudOpacity")
                     self.hudController.setOpacity(clamped)
                     if preview {
-                        self.hudController.showOpacityPreview(anchorFrame: self.statusItem.button?.window?.frame)
+                        self.hudController.showOpacityPreview(anchorFrame: self.statusItem?.button?.window?.frame)
                     }
                 }
                 return (200, jsonBytes(["ok": true, "hud_opacity": clamped]))
@@ -4191,7 +4265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "浮窗透明度：\(Int(round(clamped * 100)))%"
         )
         hudController.setOpacity(clamped)
-        hudController.showOpacityPreview(anchorFrame: statusItem.button?.window?.frame)
+        hudController.showOpacityPreview(anchorFrame: statusItem?.button?.window?.frame)
     }
 
     @objc private func onSelectOpacityPreset(_ sender: NSMenuItem) {
@@ -4199,7 +4273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateLock.lock(); hudOpacity = clamped; stateLock.unlock()
         UserDefaults.standard.set(clamped, forKey: "hudOpacity")
         hudController.setOpacity(clamped)
-        hudController.showOpacityPreview(anchorFrame: statusItem.button?.window?.frame)
+        hudController.showOpacityPreview(anchorFrame: statusItem?.button?.window?.frame)
     }
 
     @objc private func toggleExcludeCapture() {
