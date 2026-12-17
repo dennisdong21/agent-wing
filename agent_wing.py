@@ -119,6 +119,18 @@ def app_release(app: str, hold_id: str = "", grace_sec: float = 10.0, clear_all:
     return data
 
 
+def open_url_on_vdisplay(url: str) -> dict[str, Any]:
+    """Open a URL in a new background tab inside the virtual display's Standby Chrome window."""
+    _, data = _req("POST", "/vdisplay/open-url", {"url": url}, timeout=8.0)
+    return data
+
+
+def close_vdisplay_tab(tab_id: int) -> dict[str, Any]:
+    """Close a specific tab inside the virtual display's Standby Chrome window."""
+    _, data = _req("POST", "/vdisplay/close-tab", {"tab_id": int(tab_id)}, timeout=4.0)
+    return data
+
+
 class WingLease:
     """Context manager combining HUD task visibility and automatic app parking.
 
@@ -255,6 +267,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     vd_sub.add_parser("info", help="Show virtual display status and resolution")
     vd_sub.add_parser("windows", help="List windows currently on the virtual display")
     vd_sub.add_parser("ensure-chrome", help="Ensure Standby Chrome window is ready on virtual display")
+
+    p_open = vd_sub.add_parser("open-url", help="Open a URL in a new background tab inside Standby Chrome on virtual display")
+    p_open.add_argument("--url", required=True)
+
+    p_ctab = vd_sub.add_parser("close-tab", help="Close a specific tab inside Standby Chrome on virtual display")
+    p_ctab.add_argument("--tab-id", type=int, required=True)
 
     p_prev = vd_sub.add_parser("preview", help="Open, close, or toggle 2x Retina live preview window")
     p_prev.add_argument("action", choices=["open", "close", "toggle"], nargs="?", default="toggle")
@@ -399,6 +417,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             _, data = _req("GET", "/vdisplay/windows")
         elif sc == "ensure-chrome":
             _, data = _req("POST", "/vdisplay/ensure-chrome", {}, timeout=8.0)
+        elif sc == "open-url":
+            data = open_url_on_vdisplay(args.url)
+        elif sc == "close-tab":
+            data = close_vdisplay_tab(args.tab_id)
         elif sc == "preview":
             _, data = _req("POST", "/vdisplay/preview", {"action": args.action})
         elif sc == "move-app":
