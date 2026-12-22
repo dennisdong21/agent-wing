@@ -83,7 +83,7 @@ def _classify_tool(tool_name: str, tool_input: dict[str, Any]) -> Optional[dict[
             "target_app": "Google Chrome",
             "title": f"Browser: {action or 'automation'}",
             "detail": detail,
-            "est_sec": 12.0,
+            "est_sec": 0.0,
             "auto_park": False,  # Chrome uses its dedicated Standby Chrome window
         }
 
@@ -103,7 +103,7 @@ def _classify_tool(tool_name: str, tool_input: dict[str, Any]) -> Optional[dict[
             "target_app": app or "macOS Desktop",
             "title": f"Desktop GUI: {action or 'control'}",
             "detail": detail,
-            "est_sec": 10.0,
+            "est_sec": 0.0 if app else 10.0,
             "auto_park": bool(app and app.lower() != "google chrome"),
         }
 
@@ -118,7 +118,7 @@ def _classify_tool(tool_name: str, tool_input: dict[str, Any]) -> Optional[dict[
                 "target_app": app,
                 "title": f"Automating {app}",
                 "detail": cmd.strip().splitlines()[0][:72],
-                "est_sec": 10.0,
+                "est_sec": 0.0 if m else 10.0,
                 "auto_park": bool(m and app.lower() != "google chrome"),
             }
 

@@ -1,4 +1,5 @@
 import Cocoa
+import IOKit.pwr_mgt
 import CoreGraphics
 import ApplicationServices
 import QuartzCore
@@ -74,10 +75,40 @@ private var appBrandName: String {
     return L("Agent Wing", "代理之翼")
 }
 
+// MARK: - UU Remote Guard
+
+/// Adding or removing a display kills UU Remote's SCStream, and UURemoteServer does not recover by itself.
+enum UURemoteGuard {
+    private static var pendingRefresh: DispatchWorkItem?
+
+    /// UURemoteServer holds this named power assertion only while a remote session is connected.
+    static func sessionActive() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
+              let byPid = raw?.takeRetainedValue() as? [AnyHashable: [[String: Any]]] else { return false }
+        return byPid.values.joined().contains { ($0["AssertName"] as? String) == "UURemote Disable Display Sleep" }
+    }
+
+    /// Call on the main thread after a display was added or removed. UURemoteService relaunches the server.
+    static func scheduleRefresh() {
+        pendingRefresh?.cancel()
+        let work = DispatchWorkItem {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            p.arguments = ["-x", "UURemoteServer"]
+            try? p.run()
+            NSLog("[Agent Wing] display layout changed, UURemoteServer refreshed")
+        }
+        pendingRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+}
+
 // MARK: - Native 2x HiDPI Virtual Display Manager
 
 final class HiDPIVirtualDisplayManager {
     private var virtualDisplay: CGVirtualDisplay?
+    private var isCreating = false  // create() spins the run loop; block re-entry
     private var targetLogicalW: Int = 1440
     private var targetLogicalH: Int = 900
     var onReconfigured: ((CGRect) -> Void)?
@@ -195,7 +226,50 @@ final class HiDPIVirtualDisplayManager {
             }
             return info()
         }
+        if isCreating { return info() }
+        isCreating = true
+        defer { isCreating = false }
 
+        // WindowServer may hand virtual displays of different processes the same CGDisplayUnitNumber.
+        // SCStream (used by UU Remote) routes by unit, so a clash streams the wrong screen.
+        // Keep clashing displays alive as placeholders until a free unit is assigned, then drop them.
+        let usedUnits = Set(onlineDisplays().map { CGDisplayUnitNumber($0) })
+        var placeholders: [CGVirtualDisplay] = []
+        for attempt in 0..<4 {
+            guard let vd = createOne(w: w, h: h, serialNum: UInt32(1 + attempt)) else { break }
+            virtualDisplay = vd
+            let unit = CGDisplayUnitNumber(vd.displayID)
+            if !usedUnits.contains(unit) {
+                NSLog("[Agent Wing] virtual display id=%u unit=%u (placeholders=%d)", vd.displayID, unit, placeholders.count)
+                break
+            }
+            NSLog("[Agent Wing] virtual display id=%u clashes on unit=%u, retry %d", vd.displayID, unit, attempt + 1)
+            placeholders.append(vd)
+        }
+        guard let vd = virtualDisplay else { return nil }
+        placeholders.removeAll()
+        UURemoteGuard.scheduleRefresh()
+
+        _ = applyHiDPIMode(vd.displayID, w: w, h: h)
+        let settleDeadline = Date().addingTimeInterval(0.8)
+        while !isValidVirtualBounds(CGDisplayBounds(vd.displayID)) && Date() < settleDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            _ = applyHiDPIMode(vd.displayID, w: w, h: h)
+        }
+        onBoundsChanged?(activeDisplayBounds())
+        let did = vd.displayID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, self.virtualDisplay?.displayID == did else { return }
+            _ = self.applyHiDPIMode(did, w: self.targetLogicalW, h: self.targetLogicalH)
+            if let bounds = self.activeDisplayBounds() {
+                self.onBoundsChanged?(bounds)
+                self.onReconfigured?(bounds)
+            }
+        }
+        return info()
+    }
+
+    private func createOne(w: Int, h: Int, serialNum: UInt32) -> CGVirtualDisplay? {
         let desc = CGVirtualDisplayDescriptor()
         desc.setDispatchQueue(DispatchQueue.main)
         desc.name = "Agent Wing"
@@ -204,7 +278,7 @@ final class HiDPIVirtualDisplayManager {
         desc.sizeInMillimeters = CGSize(width: 600, height: 375)
         desc.vendorID = 0x4157  // "AW"
         desc.productID = 0x5747 // "WG"
-        desc.serialNum = 1
+        desc.serialNum = serialNum
 
         let vd = CGVirtualDisplay(descriptor: desc)
         let settings = CGVirtualDisplaySettings()
@@ -229,29 +303,12 @@ final class HiDPIVirtualDisplayManager {
         }
         settings.modes = cgModes
         guard vd.apply(settings), vd.displayID != 0 else { return nil }
-        virtualDisplay = vd
 
         let deadline = Date().addingTimeInterval(2.5)
         while !onlineDisplays().contains(vd.displayID) && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         }
-        _ = applyHiDPIMode(vd.displayID, w: w, h: h)
-        let settleDeadline = Date().addingTimeInterval(0.8)
-        while !isValidVirtualBounds(CGDisplayBounds(vd.displayID)) && Date() < settleDeadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-            _ = applyHiDPIMode(vd.displayID, w: w, h: h)
-        }
-        onBoundsChanged?(activeDisplayBounds())
-        let did = vd.displayID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self = self, self.virtualDisplay?.displayID == did else { return }
-            _ = self.applyHiDPIMode(did, w: self.targetLogicalW, h: self.targetLogicalH)
-            if let bounds = self.activeDisplayBounds() {
-                self.onBoundsChanged?(bounds)
-                self.onReconfigured?(bounds)
-            }
-        }
-        return info()
+        return vd
     }
 
     var activeDisplayID: CGDirectDisplayID? {
@@ -269,8 +326,13 @@ final class HiDPIVirtualDisplayManager {
 
     func remove() -> Bool {
         guard virtualDisplay != nil else { return false }
+        if UURemoteGuard.sessionActive() {
+            NSLog("[Agent Wing] UU Remote session active, keeping the virtual display")
+            return false
+        }
         virtualDisplay = nil
         onBoundsChanged?(nil)
+        UURemoteGuard.scheduleRefresh()
         return true
     }
 }
@@ -458,8 +520,21 @@ struct VDisplayPersistentState: Codable {
     var stageActive: Bool = false
     var standbyChromeWindowID: Int? = nil
     var pinnedApps: [String] = []
+    var userUnpinnedApps: [String] = []
     var savedWindowFrames: [String: SavedRect] = [:]  // "<pid>:<wid>" -> primary screen rect
     var savedAppFrames: [String: SavedRect] = [:]     // "<appName>" -> primary screen rect
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stageActive = try c.decodeIfPresent(Bool.self, forKey: .stageActive) ?? false
+        standbyChromeWindowID = try c.decodeIfPresent(Int.self, forKey: .standbyChromeWindowID)
+        pinnedApps = try c.decodeIfPresent([String].self, forKey: .pinnedApps) ?? []
+        userUnpinnedApps = try c.decodeIfPresent([String].self, forKey: .userUnpinnedApps) ?? []
+        savedWindowFrames = try c.decodeIfPresent([String: SavedRect].self, forKey: .savedWindowFrames) ?? [:]
+        savedAppFrames = try c.decodeIfPresent([String: SavedRect].self, forKey: .savedAppFrames) ?? [:]
+    }
 }
 
 final class NativeWindowManager {
@@ -478,6 +553,8 @@ final class NativeWindowManager {
         } else {
             self.state = VDisplayPersistentState()
         }
+        // 2026-12-23: Do NOT auto-pin Gemini.app to the virtual display anymore (Gemini tasks run in Tart agent-vm).
+        // Respect whatever pinnedApps the user explicitly configured.
     }
 
     private func saveLocked() {
@@ -514,11 +591,23 @@ final class NativeWindowManager {
         return res
     }
 
-    func setAppPinned(_ appName: String, pinned: Bool) {
+    func pinnedAppNames() -> [String] {
+        lock.lock()
+        let res = state.pinnedApps
+        lock.unlock()
+        return res
+    }
+
+    func setAppPinned(_ appName: String, pinned: Bool, userInitiated: Bool = false) {
         lock.lock()
         state.pinnedApps.removeAll(where: { $0.caseInsensitiveCompare(appName) == .orderedSame })
         if pinned {
             state.pinnedApps.append(appName)
+            state.userUnpinnedApps.removeAll(where: { $0.caseInsensitiveCompare(appName) == .orderedSame })
+        } else if userInitiated {
+            if !state.userUnpinnedApps.contains(where: { $0.caseInsensitiveCompare(appName) == .orderedSame }) {
+                state.userUnpinnedApps.append(appName)
+            }
         }
         saveLocked()
         lock.unlock()
@@ -576,8 +665,16 @@ final class NativeWindowManager {
         let marginBottom: CGFloat = 24
         let maxW = max(640, vdBounds.width - marginX * 2)
         let maxH = max(440, vdBounds.height - marginTop - marginBottom)
-        let w = min(maxW, max(720, original?.width ?? maxW))
-        let h = min(maxH, max(500, original?.height ?? maxH))
+        let w: CGFloat
+        let h: CGFloat
+        if let orig = original, (orig.width < 600 || orig.height < 420) {
+            // Preserve compact dimensions for auxiliary sheets/popovers/dialogs instead of stretching them
+            w = min(maxW, max(80, orig.width))
+            h = min(maxH, max(40, orig.height))
+        } else {
+            w = min(maxW, max(720, original?.width ?? maxW))
+            h = min(maxH, max(500, original?.height ?? maxH))
+        }
         let x = vdBounds.minX + (vdBounds.width - w) / 2.0
         let y = vdBounds.minY + marginTop + max(0, (maxH - h) / 2.0)
         return CGRect(x: round(x), y: round(y), width: round(w), height: round(h))
@@ -736,6 +833,10 @@ final class NativeWindowManager {
         return (ok, ok ? 1 : 0)
     }
 
+    private func isMenuBarStrip(_ rect: CGRect) -> Bool {
+        return rect.minY < 34 && rect.height <= 36
+    }
+
     func moveAppToVirtualDisplay(appName: String, vdBounds: CGRect, pin: Bool) -> (ok: Bool, moved: Int, error: String?) {
         if pin {
             setAppPinned(appName, pinned: true)
@@ -752,7 +853,7 @@ final class NativeWindowManager {
         for pid in pids {
             let wins = axWindows(for: pid)
             for el in wins {
-                guard let cf = axFrame(el), cf.width >= 160, cf.height >= 120 else { continue }
+                guard let cf = axFrame(el), cf.width >= 80, cf.height >= 40, !isMenuBarStrip(cf) else { continue }
                 let wid = axWindowID(el) ?? 0
                 if isOnVirtualDisplay(cf, vdBounds: vdBounds) {
                     if cf.width <= vdBounds.width + 20 && cf.height <= vdBounds.height + 20 {
@@ -761,10 +862,12 @@ final class NativeWindowManager {
                     }
                 } else {
                     lock.lock()
-                    if wid != 0 {
+                    if wid != 0 && state.savedWindowFrames["\(pid):\(wid)"] == nil {
                         state.savedWindowFrames["\(pid):\(wid)"] = SavedRect(cf)
                     }
-                    state.savedAppFrames[appName] = SavedRect(cf)
+                    if cf.width >= 300 && cf.height >= 240 && state.savedAppFrames[appName] == nil {
+                        state.savedAppFrames[appName] = SavedRect(cf)
+                    }
                     saveLocked()
                     lock.unlock()
                 }
@@ -778,12 +881,76 @@ final class NativeWindowManager {
         return (ok, moved, ok ? nil : "Window(s) for '\(appName)' did not land on virtual display")
     }
 
+    @discardableResult
+    func enforcePinnedAppsOnVirtualDisplay(vdBounds: CGRect, targetAppName: String? = nil) -> Int {
+        guard AXIsProcessTrusted() else { return 0 }
+        let pinned = pinnedAppNames()
+        guard !pinned.isEmpty else { return 0 }
+
+        let candidates: [String]
+        if let target = targetAppName {
+            guard pinned.contains(where: { $0.caseInsensitiveCompare(target) == .orderedSame }) else { return 0 }
+            candidates = [target]
+        } else {
+            candidates = pinned
+        }
+
+        // Fast CGWindowList pre-scan (<2ms) so idle ticks do zero AX IPC unless a pinned window escaped.
+        var escapedApps = Set<String>()
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for raw in list {
+                guard let layer = raw[kCGWindowLayer as String] as? Int, layer >= 0 && layer <= 105 else { continue }
+                guard let owner = raw[kCGWindowOwnerName as String] as? String, !owner.isEmpty else { continue }
+                guard let matched = candidates.first(where: { $0.caseInsensitiveCompare(owner) == .orderedSame }) else { continue }
+                guard let bDict = raw[kCGWindowBounds as String] as? [String: Any],
+                      let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
+                if rect.width < 80 || rect.height < 40 || isMenuBarStrip(rect) { continue }
+                if !isOnVirtualDisplay(rect, vdBounds: vdBounds) {
+                    escapedApps.insert(matched)
+                }
+            }
+        }
+
+        // If triggered directly by activation of a pinned app, still inspect its AX windows even if CGWindowList lagged.
+        if let target = targetAppName {
+            escapedApps.insert(target)
+        }
+        guard !escapedApps.isEmpty else { return 0 }
+
+        var movedTotal = 0
+        for appName in escapedApps {
+            let pids = findPIDs(for: appName)
+            for pid in pids {
+                let wins = axWindows(for: pid)
+                for el in wins {
+                    guard let cf = axFrame(el), cf.width >= 80, cf.height >= 40, !isMenuBarStrip(cf) else { continue }
+                    if isOnVirtualDisplay(cf, vdBounds: vdBounds) { continue }
+                    let wid = axWindowID(el) ?? 0
+                    lock.lock()
+                    if wid != 0 && state.savedWindowFrames["\(pid):\(wid)"] == nil {
+                        state.savedWindowFrames["\(pid):\(wid)"] = SavedRect(cf)
+                    }
+                    if cf.width >= 300 && cf.height >= 240 && state.savedAppFrames[appName] == nil {
+                        state.savedAppFrames[appName] = SavedRect(cf)
+                    }
+                    saveLocked()
+                    lock.unlock()
+                    let dest = targetRectOnVirtualDisplay(vdBounds, preserving: cf)
+                    if setAXFrame(el, to: dest) {
+                        movedTotal += 1
+                    }
+                }
+            }
+        }
+        return movedTotal
+    }
+
     func restoreAppFromVirtualDisplay(appName: String, vdBounds: CGRect?, forceUnpin: Bool) -> (ok: Bool, restored: Int) {
         if !forceUnpin && isAppPinned(appName) {
             return (true, 0)
         }
         if forceUnpin {
-            setAppPinned(appName, pinned: false)
+            setAppPinned(appName, pinned: false, userInitiated: true)
         }
         guard AXIsProcessTrusted() else { return (false, 0) }
         let pids = findPIDs(for: appName)
@@ -1013,7 +1180,9 @@ final class NativeWindowManager {
             return ["ok": true, "window_id": onVD.id, "reused": true]
         }
 
-        // 3. Create one dedicated standby Chrome window cleanly on the virtual display (no focus steal)
+        // 3. Create one dedicated standby Chrome window cleanly on the virtual display (restore prior frontmost app/window immediately)
+        let prevFrontApp = NSWorkspace.shared.frontmostApplication
+        let prevIsChrome = (prevFrontApp?.bundleIdentifier == "com.google.Chrome")
         let x1 = Int(round(vdBounds.minX + 24))
         let y1 = Int(round(vdBounds.minY + 32))
         let x2 = Int(round(vdBounds.maxX - 24))
@@ -1025,16 +1194,38 @@ final class NativeWindowManager {
             set y1 to (item 2 of argv) as integer
             set x2 to (item 3 of argv) as integer
             set y2 to (item 4 of argv) as integer
+            set restoreChrome to (item 5 of argv) is "1"
             tell application "Google Chrome"
+                set origFrontID to ""
+                if restoreChrome and (count of windows) > 0 then
+                    set origFrontID to ((id of front window) as string)
+                end if
                 set w to make new window
                 set URL of active tab of w to "about:blank"
                 set bounds of w to {x1, y1, x2, y2}
-                return id of w
+                set newID to ((id of w) as string)
+                if restoreChrome and origFrontID is not "" and origFrontID is not newID then
+                    repeat with ow in windows
+                        if ((id of ow) as string) is origFrontID then
+                            set index of ow to 1
+                            exit repeat
+                        end if
+                    end repeat
+                end if
+                return newID
             end tell
         end run
         """
-        if let out = runAppleScript(script, args: [String(x1), String(y1), String(x2), String(y2)]), let wid = Int(out) {
+        if let out = runAppleScript(script, args: [String(x1), String(y1), String(x2), String(y2), prevIsChrome ? "1" : "0"]), let wid = Int(out) {
             _ = positionChromeAppleScriptWindow(windowID: wid, vdBounds: vdBounds)
+            if let prev = prevFrontApp, !prevIsChrome {
+                let bid = prev.bundleIdentifier
+                DispatchQueue.main.async {
+                    if !prev.activate(options: .activateIgnoringOtherApps), let bid = bid {
+                        _ = self.runAppleScript("tell application id \"\(bid)\" to activate")
+                    }
+                }
+            }
             lock.lock()
             state.standbyChromeWindowID = wid
             saveLocked()
@@ -1044,44 +1235,160 @@ final class NativeWindowManager {
         return ["ok": false, "reason": "Failed to create standby Chrome window (check Automation permission)"]
     }
 
-    /// Opens a URL in a new background tab inside the virtual display's Standby Chrome window,
+    /// Opens a URL in a background tab inside an on-demand Chrome window on the virtual display,
     /// returning the real Chrome window_id and tab_id (compatible with Kimi WebBridge attach_tab).
+    /// Creates a Chrome window directly with `url` (no persistent empty about:blank tab) if none exists on the virtual display.
     func openURLInStandbyChrome(url: String, vdBounds: CGRect) -> [String: Any] {
-        let ensureRes = ensureStandbyChromeWindow(vdBounds: vdBounds)
-        guard let ok = ensureRes["ok"] as? Bool, ok, let wid = ensureRes["window_id"] as? Int else {
-            return ["ok": false, "error": ensureRes["reason"] ?? "Standby Chrome unavailable"]
+        guard FileManager.default.fileExists(atPath: "/Applications/Google Chrome.app") else {
+            return ["ok": false, "error": "Google Chrome not installed"]
         }
-        let script = """
-        on run argv
-            set targetWID to item 1 of argv
-            set targetURL to item 2 of argv
-            tell application "Google Chrome"
-                repeat with w in windows
-                    if ((id of w) as string) is targetWID then
-                        set t to make new tab at end of tabs of w with properties {URL:targetURL}
-                        return targetWID & "|" & ((id of t) as string)
+        let asWindows = listChromeAppleScriptWindows()
+        var existingWID: Int? = nil
+        if let sid = standbyChromeWindowID, let match = asWindows.first(where: { $0.id == sid }) {
+            if !isOnVirtualDisplay(match.bounds, vdBounds: vdBounds) || match.bounds.width > vdBounds.width + 20 || match.bounds.height > vdBounds.height + 20 {
+                _ = positionChromeAppleScriptWindow(windowID: sid, vdBounds: vdBounds)
+            }
+            existingWID = sid
+        } else if let onVD = asWindows.first(where: { isOnVirtualDisplay($0.bounds, vdBounds: vdBounds) }) {
+            if onVD.bounds.width > vdBounds.width + 20 || onVD.bounds.height > vdBounds.height + 20 {
+                _ = positionChromeAppleScriptWindow(windowID: onVD.id, vdBounds: vdBounds)
+            }
+            lock.lock()
+            state.standbyChromeWindowID = onVD.id
+            saveLocked()
+            lock.unlock()
+            existingWID = onVD.id
+        }
+
+        if let wid = existingWID {
+            let prevFrontApp = NSWorkspace.shared.frontmostApplication
+            let prevIsChrome = (prevFrontApp?.bundleIdentifier == "com.google.Chrome")
+            let script = """
+            on run argv
+                set targetWID to item 1 of argv
+                set targetURL to item 2 of argv
+                set restoreChrome to (item 3 of argv) is "1"
+                tell application "Google Chrome"
+                    set origFrontID to ""
+                    if restoreChrome and (count of windows) > 0 then
+                        set origFrontID to ((id of front window) as string)
                     end if
-                end repeat
+                    repeat with w in windows
+                        if ((id of w) as string) is targetWID then
+                            if (count of tabs of w) is 1 then
+                                set u1 to URL of tab 1 of w
+                                if u1 is "about:blank" or u1 is "chrome://newtab/" or u1 is "" then
+                                    set URL of tab 1 of w to targetURL
+                                    return targetWID & "|" & ((id of tab 1 of w) as string) & "|0"
+                                end if
+                            end if
+                            set t to make new tab at end of tabs of w with properties {URL:targetURL}
+                            if restoreChrome and origFrontID is not "" and origFrontID is not targetWID then
+                                repeat with ow in windows
+                                    if ((id of ow) as string) is origFrontID then
+                                        set index of ow to 1
+                                        exit repeat
+                                    end if
+                                end repeat
+                            end if
+                            return targetWID & "|" & ((id of t) as string) & "|1"
+                        end if
+                    end repeat
+                end tell
+                return ""
+            end run
+            """
+            if let out = runAppleScript(script, args: [String(wid), url, prevIsChrome ? "1" : "0"]), !out.isEmpty {
+                let parts = out.split(separator: "|").map(String.init)
+                if parts.count >= 2, let rWid = Int(parts[0]), let rTid = Int(parts[1]) {
+                    let createdNewTab = (parts.count >= 3 && parts[2] == "1")
+                    if createdNewTab, let prev = prevFrontApp, !prevIsChrome {
+                        let bid = prev.bundleIdentifier
+                        DispatchQueue.main.async {
+                            if !prev.activate(options: .activateIgnoringOtherApps), let bid = bid {
+                                _ = self.runAppleScript("tell application id \"\(bid)\" to activate")
+                            }
+                        }
+                    }
+                    return [
+                        "ok": true,
+                        "window_id": rWid,
+                        "tab_id": rTid,
+                        "url": url,
+                        "reused_window": true,
+                    ]
+                }
+            }
+        }
+
+        // Create a dedicated virtual-display Chrome window on demand directly with targetURL.
+        // Snapshot & immediately restore prior frontmost app/window so the user's keyboard focus never stays on the virtual-display window.
+        let prevFrontApp = NSWorkspace.shared.frontmostApplication
+        let prevIsChrome = (prevFrontApp?.bundleIdentifier == "com.google.Chrome")
+        let x1 = Int(round(vdBounds.minX + 24))
+        let y1 = Int(round(vdBounds.minY + 32))
+        let x2 = Int(round(vdBounds.maxX - 24))
+        let y2 = Int(round(vdBounds.maxY - 24))
+        let createScript = """
+        on run argv
+            set x1 to (item 1 of argv) as integer
+            set y1 to (item 2 of argv) as integer
+            set x2 to (item 3 of argv) as integer
+            set y2 to (item 4 of argv) as integer
+            set targetURL to item 5 of argv
+            set restoreChrome to (item 6 of argv) is "1"
+            tell application "Google Chrome"
+                set origFrontID to ""
+                if restoreChrome and (count of windows) > 0 then
+                    set origFrontID to ((id of front window) as string)
+                end if
+                set w to make new window
+                set URL of active tab of w to targetURL
+                set bounds of w to {x1, y1, x2, y2}
+                set newID to ((id of w) as string)
+                set newTID to ((id of active tab of w) as string)
+                if restoreChrome and origFrontID is not "" and origFrontID is not newID then
+                    repeat with ow in windows
+                        if ((id of ow) as string) is origFrontID then
+                            set index of ow to 1
+                            exit repeat
+                        end if
+                    end repeat
+                end if
+                return newID & "|" & newTID
             end tell
-            return ""
         end run
         """
-        if let out = runAppleScript(script, args: [String(wid), url]), !out.isEmpty {
+        if let out = runAppleScript(createScript, args: [String(x1), String(y1), String(x2), String(y2), url, prevIsChrome ? "1" : "0"]), !out.isEmpty {
             let parts = out.split(separator: "|").map(String.init)
             if parts.count == 2, let rWid = Int(parts[0]), let rTid = Int(parts[1]) {
+                _ = positionChromeAppleScriptWindow(windowID: rWid, vdBounds: vdBounds)
+                if let prev = prevFrontApp, !prevIsChrome {
+                    let bid = prev.bundleIdentifier
+                    DispatchQueue.main.async {
+                        if !prev.activate(options: .activateIgnoringOtherApps), let bid = bid {
+                            _ = self.runAppleScript("tell application id \"\(bid)\" to activate")
+                        }
+                    }
+                }
+                lock.lock()
+                state.standbyChromeWindowID = rWid
+                saveLocked()
+                lock.unlock()
                 return [
                     "ok": true,
                     "window_id": rWid,
                     "tab_id": rTid,
                     "url": url,
-                    "reused_window": (ensureRes["reused"] as? Bool) ?? false,
+                    "reused_window": false,
                 ]
             }
         }
-        return ["ok": false, "error": "Failed to open tab in standby Chrome window \(wid)"]
+        return ["ok": false, "error": "Failed to open tab in on-demand virtual display Chrome window"]
     }
 
-    /// Closes a specific tab inside the Standby Chrome window while keeping an about:blank anchor tab alive.
+    /// Closes a specific tab inside the virtual-display Chrome window; closes the window completely
+    /// when it was the last tab (strictly zero persistent empty `about:blank` window).
     func closeTabInStandbyChrome(tabID: Int) -> [String: Any] {
         guard let wid = standbyChromeWindowID else {
             return ["ok": false, "error": "No standby Chrome window tracked"]
@@ -1103,8 +1410,8 @@ final class NativeWindowManager {
                                     close t
                                     return "closed"
                                 else
-                                    set URL of t to "about:blank"
-                                    return "reset"
+                                    close w
+                                    return "window_closed"
                                 end if
                             end if
                         end repeat
@@ -1116,8 +1423,16 @@ final class NativeWindowManager {
         end run
         """
         let res = runAppleScript(script, args: [String(wid), String(tabID)]) ?? "error"
+        if res == "window_closed" || res == "missing" {
+            lock.lock()
+            if state.standbyChromeWindowID == wid {
+                state.standbyChromeWindowID = nil
+                saveLocked()
+            }
+            lock.unlock()
+        }
         return [
-            "ok": res == "closed" || res == "reset" || res == "not_found",
+            "ok": res == "closed" || res == "window_closed" || res == "not_found",
             "status": res,
             "window_id": wid,
             "tab_id": tabID,
@@ -1245,6 +1560,62 @@ final class HistoryStore {
         lock.lock()
         entries = loaded
         lock.unlock()
+    }
+
+    private static func normalizeTitleForEstimate(_ raw: String) -> String {
+        var s = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if let r = s.range(of: "（") { s = String(s[..<r.lowerBound]) }
+        if let r = s.range(of: "(") { s = String(s[..<r.lowerBound]) }
+        s = s.replacingOccurrences(of: #"[0-9]+"#, with: "", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func estimateForegroundDuration(targetApp: String, title: String, callerEst: Double) -> Double {
+        let normApp = targetApp.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let normTitle = Self.normalizeTitleForEstimate(title)
+
+        lock.lock()
+        let snapshot = entries
+        lock.unlock()
+
+        let fg = snapshot.filter {
+            $0.mode == LeaseMode.foreground.rawValue
+                && $0.status == "completed"
+                && $0.elapsedSec >= 0.3
+                && $0.elapsedSec <= 120.0
+        }
+
+        let exact = fg.filter {
+            let ea = ($0.targetApp ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let et = Self.normalizeTitleForEstimate($0.title)
+            return ea == normApp && !normTitle.isEmpty && et == normTitle
+        }
+        let appOnly = fg.filter {
+            let ea = ($0.targetApp ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            return !normApp.isEmpty && ea == normApp
+        }
+
+        let pool: [HistoryEntry]
+        if exact.count >= 3 {
+            pool = Array(exact.suffix(25))
+        } else if appOnly.count >= 3 {
+            pool = Array(appOnly.suffix(25))
+        } else {
+            pool = []
+        }
+
+        if pool.count >= 3 {
+            let vals = pool.map { $0.elapsedSec }.sorted()
+            let idx = min(vals.count - 1, max(0, Int(ceil(Double(vals.count) * 0.80)) - 1))
+            let p80 = vals[idx]
+            let buffered = ceil(p80 * 1.15)
+            return min(90.0, max(2.0, buffered))
+        }
+
+        if callerEst > 0 {
+            return min(90.0, max(3.0, ceil(callerEst * 1.25)))
+        }
+        return 6.0
     }
 
     func append(from lease: TaskLease, status: String) {
@@ -1997,50 +2368,41 @@ class HUDWindowController: NSObject {
 
         positionUnderAnchor(anchorFrame)
 
-        let overdue = primary.estSec > 0 && primary.remainingSec < 0
         let barAccent: NSColor
         let pillAccent: NSColor
         let modeText = primary.mode.displayLabel
-        if overdue {
-            barAccent = NSColor(srgbRed: 0.78, green: 0.44, blue: 1.0, alpha: 1.0)
-            pillAccent = NSColor(srgbRed: 0.56, green: 0.22, blue: 0.88, alpha: 1.0)
-        } else {
-            switch primary.mode {
-            case .foreground:
-                barAccent = NSColor(srgbRed: 1.0, green: 0.28, blue: 0.46, alpha: 1.0)
-                pillAccent = NSColor(srgbRed: 0.86, green: 0.16, blue: 0.32, alpha: 1.0)
-            case .vdisplay:
-                barAccent = NSColor(srgbRed: 0.26, green: 0.74, blue: 1.0, alpha: 1.0)
-                pillAccent = NSColor(srgbRed: 0.06, green: 0.48, blue: 0.92, alpha: 1.0)
-            case .background:
-                barAccent = NSColor(srgbRed: 0.20, green: 0.86, blue: 0.78, alpha: 1.0)
-                pillAccent = NSColor(srgbRed: 0.05, green: 0.56, blue: 0.52, alpha: 1.0)
-            }
+        switch primary.mode {
+        case .foreground:
+            barAccent = NSColor(srgbRed: 1.0, green: 0.28, blue: 0.46, alpha: 1.0)
+            pillAccent = NSColor(srgbRed: 0.86, green: 0.16, blue: 0.32, alpha: 1.0)
+        case .vdisplay:
+            barAccent = NSColor(srgbRed: 0.26, green: 0.74, blue: 1.0, alpha: 1.0)
+            pillAccent = NSColor(srgbRed: 0.06, green: 0.48, blue: 0.92, alpha: 1.0)
+        case .background:
+            barAccent = NSColor(srgbRed: 0.20, green: 0.86, blue: 0.78, alpha: 1.0)
+            pillAccent = NSColor(srgbRed: 0.05, green: 0.56, blue: 0.52, alpha: 1.0)
         }
 
         accentBar.layer?.backgroundColor = barAccent.cgColor
         modePill.layer?.backgroundColor = pillAccent.cgColor
-        modePillLabel.stringValue = overdue ? L("Overdue", "超时") : modeText
+        modePillLabel.stringValue = modeText
         badgeLabel.textColor = NSColor.white
         progressFill.layer?.backgroundColor = barAccent.cgColor
 
         let appLabel = primary.targetApp.isEmpty ? L("Desktop", "桌面") : primary.targetApp
         badgeLabel.stringValue = appLabel
 
-        if primary.estSec > 0 {
-            if primary.remainingSec >= 0 {
+        let showEst = primary.mode == .foreground && primary.estSec > 0
+        if showEst {
+            if primary.remainingSec > 0 {
                 timerLabel.stringValue = L(
                     "\(Int(ceil(primary.remainingSec)))s left",
                     "剩 \(Int(ceil(primary.remainingSec)))s"
                 )
-                timerLabel.textColor = NSColor.white
             } else {
-                timerLabel.stringValue = L(
-                    "+\(Int(ceil(-primary.remainingSec)))s",
-                    "超时 +\(Int(ceil(-primary.remainingSec)))s"
-                )
-                timerLabel.textColor = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.30, alpha: 1.0)
+                timerLabel.stringValue = L("Finishing…", "即将完成")
             }
+            timerLabel.textColor = NSColor.white
         } else {
             timerLabel.stringValue = "\(Int(primary.elapsedSec))s"
             timerLabel.textColor = NSColor.white
@@ -2063,21 +2425,13 @@ class HUDWindowController: NSObject {
         }
         detailLabel.stringValue = stepParts.joined(separator: " · ")
 
-        if primary.estSec > 0 {
+        if showEst && primary.remainingSec > 0 {
             let estInt = Int(round(primary.estSec))
             let elapInt = Int(primary.elapsedSec)
-            if primary.remainingSec >= 0 {
-                durationLabel.stringValue = L(
-                    "~\(estInt)s · \(elapInt)s elapsed",
-                    "约 \(estInt)s · 已用 \(elapInt)s"
-                )
-            } else {
-                let overInt = Int(ceil(-primary.remainingSec))
-                durationLabel.stringValue = L(
-                    "~\(estInt)s · \(elapInt)s elapsed (+\(overInt)s)",
-                    "约 \(estInt)s · 已用 \(elapInt)s（超出 +\(overInt)s）"
-                )
-            }
+            durationLabel.stringValue = L(
+                "~\(estInt)s · \(elapInt)s elapsed",
+                "约 \(estInt)s · 已用 \(elapInt)s"
+            )
         } else {
             durationLabel.stringValue = L("\(Int(primary.elapsedSec))s elapsed", "已用 \(Int(primary.elapsedSec))s")
         }
@@ -2138,10 +2492,9 @@ final class PreviewCanvasView: NSView {
 
     private let videoLayer = CALayer()
     private var videoAspect: CGFloat = 16.0 / 10.0
-    private var dragSavedPos: CGPoint?
-    private var isDraggingVirtual: Bool = false
 
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2231,97 +2584,122 @@ final class PreviewCanvasView: NSView {
         return out
     }
 
+    private func liveHostCGPoint(from event: NSEvent) -> CGPoint {
+        if let win = self.window {
+            let screenPt = win.convertPoint(toScreen: event.locationInWindow)
+            let primaryHeight = NSScreen.screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
+            })?.frame.height ?? (NSScreen.main?.frame.height ?? 982.0)
+            return CGPoint(x: screenPt.x, y: primaryHeight - screenPt.y)
+        }
+        return CGEvent(source: nil)?.location ?? CGPoint(x: 500, y: 500)
+    }
+
+    private func postSyntheticMouse(_ type: CGEventType, at pt: CGPoint, button: CGMouseButton = .left, clickState: Int64 = 1, mods: CGEventFlags = []) {
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
+            ev.flags = mods
+            if type == .leftMouseDown || type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseUp {
+                ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+            }
+            ev.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        guard interactiveEnabled else { super.mouseDown(with: event); return }
-        let loc = convert(event.locationInWindow, from: nil)
-        guard let targetPt = mapToVirtualDisplay(loc) else { return }
-        let savedPos = CGEvent(source: nil)?.location ?? NSEvent.mouseLocation
-        dragSavedPos = savedPos
-        isDraggingVirtual = true
+        guard interactiveEnabled, let win = self.window else { super.mouseDown(with: event); return }
+        let startLoc = convert(event.locationInWindow, from: nil)
+        guard let startTarget = mapToVirtualDisplay(startLoc) else { return }
         let clickState = Int64(max(1, event.clickCount))
         let mods = cgModifiers(from: event.modifierFlags)
-        onBeforeInjectInput?(0.55)
-        CGWarpMouseCursorPosition(targetPt)
-        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: targetPt, mouseButton: .left) {
-            mv.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
-            mv.post(tap: .cghidEventTap)
-        }
-        if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: targetPt, mouseButton: .left) {
-            down.flags = mods
-            down.setIntegerValueField(.mouseEventClickState, value: clickState)
-            down.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
-            down.post(tap: .cghidEventTap)
-        }
-    }
 
-    override func mouseDragged(with event: NSEvent) {
-        guard interactiveEnabled, isDraggingVirtual else { super.mouseDragged(with: event); return }
-        let loc = convert(event.locationInWindow, from: nil)
-        guard let targetPt = mapToVirtualDisplay(loc) else { return }
-        onBeforeInjectInput?(0.55)
-        if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: targetPt, mouseButton: .left) {
-            drag.flags = cgModifiers(from: event.modifierFlags)
-            drag.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
-            drag.post(tap: .cghidEventTap)
-        }
-    }
+        // Track inside preview window without stranding physical cursor on virtual display.
+        // Normal clicks (<5pt move) execute atomically on release -> zero lost mouseUp, zero cursor float.
+        var didDrag = false
+        var lastTarget = startTarget
 
-    override func mouseUp(with event: NSEvent) {
-        guard interactiveEnabled, isDraggingVirtual else { super.mouseUp(with: event); return }
-        isDraggingVirtual = false
-        let savedPos = dragSavedPos
-        dragSavedPos = nil
-        let loc = convert(event.locationInWindow, from: nil)
-        onBeforeInjectInput?(0.35)
-        if let pt = mapToVirtualDisplay(loc),
-           let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-            up.flags = cgModifiers(from: event.modifierFlags)
-            up.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, event.clickCount)))
-            up.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
-            up.post(tap: .cghidEventTap)
-        }
-        if let sp = savedPos {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                CGWarpMouseCursorPosition(sp)
+        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { ev, stop in
+            guard let ev = ev else { stop.pointee = true; return }
+            let curLoc = self.convert(ev.locationInWindow, from: nil)
+            let curTarget = self.mapToVirtualDisplay(curLoc) ?? lastTarget
+
+            if ev.type == .leftMouseDragged {
+                let dist = hypot(curLoc.x - startLoc.x, curLoc.y - startLoc.y)
+                if !didDrag && dist >= 5.0 {
+                    didDrag = true
+                    self.onBeforeInjectInput?(0.65)
+                    CGAssociateMouseAndMouseCursorPosition(0)
+                    CGWarpMouseCursorPosition(startTarget)
+                    self.postSyntheticMouse(.mouseMoved, at: startTarget, mods: mods)
+                    self.postSyntheticMouse(.leftMouseDown, at: startTarget, clickState: clickState, mods: mods)
+                }
+                if didDrag {
+                    lastTarget = curTarget
+                    self.onBeforeInjectInput?(0.55)
+                    CGWarpMouseCursorPosition(curTarget)
+                    self.postSyntheticMouse(.leftMouseDragged, at: curTarget, mods: self.cgModifiers(from: ev.modifierFlags))
+                }
+            } else if ev.type == .leftMouseUp {
+                let hostPt = self.liveHostCGPoint(from: ev)
+                let upMods = self.cgModifiers(from: ev.modifierFlags)
+                self.onBeforeInjectInput?(0.35)
+                if didDrag {
+                    CGWarpMouseCursorPosition(curTarget)
+                    self.postSyntheticMouse(.leftMouseUp, at: curTarget, clickState: clickState, mods: upMods)
+                    usleep(8_000)
+                    CGWarpMouseCursorPosition(hostPt)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                } else {
+                    CGAssociateMouseAndMouseCursorPosition(0)
+                    CGWarpMouseCursorPosition(startTarget)
+                    self.postSyntheticMouse(.mouseMoved, at: startTarget, mods: mods)
+                    usleep(6_000)
+                    self.postSyntheticMouse(.leftMouseDown, at: startTarget, clickState: clickState, mods: mods)
+                    usleep(14_000)
+                    self.postSyntheticMouse(.leftMouseUp, at: startTarget, clickState: clickState, mods: upMods)
+                    usleep(6_000)
+                    CGWarpMouseCursorPosition(hostPt)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                }
+                stop.pointee = true
             }
         }
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
         guard interactiveEnabled else { super.rightMouseDown(with: event); return }
         let loc = convert(event.locationInWindow, from: nil)
         guard let targetPt = mapToVirtualDisplay(loc) else { return }
-        let savedPos = CGEvent(source: nil)?.location ?? NSEvent.mouseLocation
-        onBeforeInjectInput?(0.45)
+        let hostPt = liveHostCGPoint(from: event)
+        onBeforeInjectInput?(0.35)
+        CGAssociateMouseAndMouseCursorPosition(0)
         CGWarpMouseCursorPosition(targetPt)
-        if let down = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: targetPt, mouseButton: .right),
-           let up = CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: targetPt, mouseButton: .right) {
-            down.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
-            up.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            CGWarpMouseCursorPosition(savedPos)
-        }
+        postSyntheticMouse(.mouseMoved, at: targetPt, button: .right)
+        usleep(5_000)
+        postSyntheticMouse(.rightMouseDown, at: targetPt, button: .right)
+        usleep(12_000)
+        postSyntheticMouse(.rightMouseUp, at: targetPt, button: .right)
+        usleep(5_000)
+        CGWarpMouseCursorPosition(hostPt)
+        CGAssociateMouseAndMouseCursorPosition(1)
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard interactiveEnabled else { super.scrollWheel(with: event); return }
         let loc = convert(event.locationInWindow, from: nil)
         guard let targetPt = mapToVirtualDisplay(loc) else { return }
-        let savedPos = CGEvent(source: nil)?.location ?? NSEvent.mouseLocation
-        onBeforeInjectInput?(0.45)
+        let hostPt = liveHostCGPoint(from: event)
+        onBeforeInjectInput?(0.25)
+        CGAssociateMouseAndMouseCursorPosition(0)
         CGWarpMouseCursorPosition(targetPt)
         if let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(event.scrollingDeltaY), wheel2: Int32(event.scrollingDeltaX), wheel3: 0) {
+            scroll.location = targetPt
             scroll.setIntegerValueField(.eventSourceUserData, value: PREVIEW_EVENT_MAGIC)
             scroll.post(tap: .cghidEventTap)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            CGWarpMouseCursorPosition(savedPos)
-        }
+        usleep(3_000)
+        CGWarpMouseCursorPosition(hostPt)
+        CGAssociateMouseAndMouseCursorPosition(1)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -2343,22 +2721,13 @@ final class PreviewCanvasView: NSView {
     }
 }
 
-final class PreviewWindow: NSWindow {
+final class PreviewWindow: NSPanel {
     var onEscapeClose: (() -> Void)?
 
-    override func cancelOperation(_ sender: Any?) { onEscapeClose?() }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            onEscapeClose?()
-            return
-        }
-        if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "w" {
-            onEscapeClose?()
-            return
-        }
-        super.keyDown(with: event)
-    }
+    override func cancelOperation(_ sender: Any?) { onEscapeClose?() }
 }
 
 final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, SCStreamOutput, SCStreamDelegate {
@@ -2418,13 +2787,18 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
         }
         ensureWindow()
         guard let win = window else { return }
+        if win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
         if let mainVis = primaryPhysicalScreen()?.visibleFrame, !mainVis.intersects(win.frame) {
             centerOnPrimaryScreen(win)
         }
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        let alreadyLive = win.isVisible && stream != nil
+        win.orderFrontRegardless()
         syncInteractionMode(promptIfUntrusted: false)
-        startStream()
+        if !alreadyLive {
+            startStream()
+        }
     }
 
     func closePreview() {
@@ -2462,10 +2836,13 @@ final class VirtualDisplayPreviewWindowController: NSObject, NSWindowDelegate, S
         let frame = NSRect(x: mainVis.midX - w / 2.0, y: mainVis.midY - h / 2.0, width: w, height: h)
         let win = PreviewWindow(
             contentRect: frame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        win.becomesKeyOnlyIfNeeded = true
+        win.hidesOnDeactivate = false
+        win.isFloatingPanel = false
         win.title = L("Agent Wing — Virtual Display", "代理之翼 · 副屏画面")
         win.minSize = NSSize(width: 500, height: 340)
         win.isReleasedWhenClosed = false
@@ -3774,6 +4151,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var opacityValueLabel: NSTextField?
     private var hideUntil: Double = 0.0
     private let stateLock = NSLock()
+    private let fenceQueue = DispatchQueue(label: "io.agentwing.vdisplay.fence", qos: .userInitiated)
+    private var lastFenceCheckAt: Double = 0.0
+    private var workspaceActivationObserver: NSObjectProtocol?
     private let listenPort: UInt16 = {
         if let raw = ProcessInfo.processInfo.environment["AGENT_WING_PORT"], let p = UInt16(raw), p >= 1024 {
             return p
@@ -3997,14 +4377,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         RunLoop.main.add(refreshTimer!, forMode: .common)
 
+        // Immediately snap escaped windows of pinned apps back onto virtual display on activation/reopen
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let appName = app.localizedName, !appName.isEmpty,
+                  self.windowManager.isAppPinned(appName),
+                  let vdb = self.vdisplayManager.activeDisplayBounds() else { return }
+            self.fenceQueue.async { [weak self] in
+                _ = self?.windowManager.enforcePinnedAppsOnVirtualDisplay(vdBounds: vdb, targetAppName: appName)
+            }
+            self.fenceQueue.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                _ = self?.windowManager.enforcePinnedAppsOnVirtualDisplay(vdBounds: vdb, targetAppName: appName)
+            }
+        }
+
         if windowManager.isStageActive {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 guard let self = self else { return }
                 _ = self.vdisplayManager.create()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
                     guard let self = self, let vdb = self.vdisplayManager.activeDisplayBounds() else { return }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        _ = self.windowManager.ensureStandbyChromeWindow(vdBounds: vdb)
+                    self.fenceQueue.async {
+                        _ = self.windowManager.enforcePinnedAppsOnVirtualDisplay(vdBounds: vdb)
                     }
                 }
             }
@@ -4031,13 +4430,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if UserDefaults.standard.object(forKey: posKey) == nil {
                     UserDefaults.standard.set(110.0, forKey: posKey)
                 }
-                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                let item = NSStatusBar.system.statusItem(withLength: 22.0)
                 item.isVisible = true
                 let menu = NSMenu()
                 menu.delegate = self
                 item.menu = menu
                 statusItem = item
             } else {
+                statusItem?.length = 22.0
                 statusItem?.isVisible = true
             }
             updateStatusBarUI()
@@ -4053,17 +4453,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             screenObserver = nil
         }
         mouseFence?.stop()
+        if let obs = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceActivationObserver = nil
+        }
         _ = vdisplayManager?.remove()
         httpServer?.stop()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            settingsWindowController.showWindow()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        return true
+        previewController.openPreview()
+        return false
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
@@ -4175,6 +4575,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        if now - lastFenceCheckAt >= 0.8,
+           let vdb = vdisplayManager.activeDisplayBounds(),
+           !windowManager.pinnedAppNames().isEmpty {
+            lastFenceCheckAt = now
+            fenceQueue.async { [weak self] in
+                _ = self?.windowManager.enforcePinnedAppsOnVirtualDisplay(vdBounds: vdb)
+            }
+        }
+
         for ex in expired {
             historyStore.append(from: ex, status: "expired")
         }
@@ -4222,20 +4631,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func makeStarIcon(color: NSColor?, muted: Bool) -> NSImage? {
         guard let base = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Agent Wing") else { return nil }
-        // Always keep the same sparkles glyph; only change its color when an agent task is active,
-        // including when floating HUD is muted ("Hide floating HUD (menu bar icon only)").
+        // Fixed pointSize/weight and fixed 18x18 canvas prevent menu bar icon width changes or neighbor shifting.
+        let baseCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        let configured: NSImage
+        let isTemplate: Bool
         if let glowColor = color {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [glowColor, glowColor]))
-            if let colored = base.withSymbolConfiguration(cfg) {
-                colored.isTemplate = false
-                return colored
-            }
+            let colorCfg = baseCfg.applying(NSImage.SymbolConfiguration(paletteColors: [glowColor, glowColor]))
+            configured = base.withSymbolConfiguration(colorCfg) ?? base
+            isTemplate = false
+        } else {
+            configured = base.withSymbolConfiguration(baseCfg) ?? base
+            isTemplate = true
         }
-        let idleCfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        let img = base.withSymbolConfiguration(idleCfg) ?? base
-        img.isTemplate = true
-        return img
+        let canvasSize = NSSize(width: 18, height: 18)
+        let fixed = NSImage(size: canvasSize, flipped: false) { rect in
+            let symSize = configured.size
+            let drawW = min(rect.width, symSize.width)
+            let drawH = min(rect.height, symSize.height)
+            let drawRect = NSRect(
+                x: round((rect.width - drawW) / 2.0 * 2.0) / 2.0,
+                y: round((rect.height - drawH) / 2.0 * 2.0) / 2.0,
+                width: drawW,
+                height: drawH
+            )
+            configured.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            return true
+        }
+        fixed.isTemplate = isTemplate
+        return fixed
     }
 
     private func updateUI(snapshot: [TaskLease], muted: Bool, popupAll: Bool, tempHidden: Bool) {
@@ -4251,14 +4674,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let btn = statusItem?.button else { return }
         if let primary = sorted.first {
             let starColor: NSColor
-            if primary.estSec > 0 && primary.remainingSec < 0 {
-                starColor = NSColor(srgbRed: 0.78, green: 0.36, blue: 1.0, alpha: 1.0)
-            } else {
-                switch primary.mode {
-                case .foreground: starColor = NSColor(srgbRed: 0.98, green: 0.20, blue: 0.38, alpha: 1.0)
-                case .vdisplay: starColor = NSColor(srgbRed: 0.16, green: 0.66, blue: 1.0, alpha: 1.0)
-                case .background: starColor = NSColor(srgbRed: 0.14, green: 0.84, blue: 0.76, alpha: 1.0)
-                }
+            switch primary.mode {
+            case .foreground: starColor = NSColor(srgbRed: 0.98, green: 0.20, blue: 0.38, alpha: 1.0)
+            case .vdisplay: starColor = NSColor(srgbRed: 0.16, green: 0.66, blue: 1.0, alpha: 1.0)
+            case .background: starColor = NSColor(srgbRed: 0.14, green: 0.84, blue: 0.76, alpha: 1.0)
             }
             btn.image = makeStarIcon(color: starColor, muted: muted)
             btn.contentTintColor = starColor
@@ -4306,8 +4725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return ["ok": false, "error": "Failed to create 2x HiDPI virtual display"]
         }
         windowManager.setStageActive(true)
-        let chromeRes = windowManager.ensureStandbyChromeWindow(vdBounds: bounds)
-        return ["ok": true, "stage_active": true, "display": info, "standby_chrome": chromeRes]
+        return ["ok": true, "stage_active": true, "display": info, "standby_chrome": ["ok": true, "mode": "on_demand"]]
     }
 
     private func performStageOff() -> [String: Any] {
@@ -4488,6 +4906,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if method == "GET" && path == "/vdisplay/info" {
             var res: [String: Any]? = nil
             DispatchQueue.main.sync { [weak self] in res = self?.vdisplayManager.info() }
+            let mainB = CGDisplayBounds(CGMainDisplayID())
+            let mainInfo: [String: Double] = [
+                "x": Double(mainB.origin.x),
+                "y": Double(mainB.origin.y),
+                "width": Double(mainB.size.width),
+                "height": Double(mainB.size.height),
+            ]
             if let info = res {
                 return (200, jsonBytes([
                     "ok": true,
@@ -4495,10 +4920,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     "stage_active": windowManager.isStageActive,
                     "standby_chrome_window_id": windowManager.standbyChromeWindowID as Any,
                     "mouse_fence_active": mouseFence.isActive,
+                    "pinned_apps": windowManager.pinnedAppNames(),
+                    "main_display": mainInfo,
                     "display": info,
                 ]))
             }
-            return (200, jsonBytes(["ok": true, "active": false, "stage_active": windowManager.isStageActive]))
+            return (200, jsonBytes([
+                "ok": true,
+                "active": false,
+                "stage_active": windowManager.isStageActive,
+                "pinned_apps": windowManager.pinnedAppNames(),
+                "main_display": mainInfo,
+            ]))
         }
 
         if method == "POST" && path == "/vdisplay/create" {
@@ -4696,6 +5129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let ttl = min(1800.0, max(5.0, (obj["ttl_sec"] as? NSNumber)?.doubleValue ?? 60.0))
             let autoMove = (obj["auto_move"] as? Bool) ?? true
+            let shouldPin = (obj["pin"] as? Bool) ?? (appName.caseInsensitiveCompare("Gemini") == .orderedSame)
             let now = Date().timeIntervalSince1970
             stateLock.lock()
             var map = appHolds[appName] ?? [:]
@@ -4709,7 +5143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var parked = false
             if en && autoMove && appName.caseInsensitiveCompare("Google Chrome") != .orderedSame {
                 if let bounds = ensureVirtualDisplayReadyBounds() {
-                    let r = windowManager.moveAppToVirtualDisplay(appName: appName, vdBounds: bounds, pin: false)
+                    let r = windowManager.moveAppToVirtualDisplay(appName: appName, vdBounds: bounds, pin: shouldPin)
                     parked = r.ok
                 }
             }
@@ -4824,7 +5258,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let origin = (obj["origin"] as? String) ?? source
             let modeStr = (obj["mode"] as? String) ?? "foreground"
             let mode = LeaseMode(rawValue: modeStr) ?? .foreground
-            let estSec = (obj["est_sec"] as? NSNumber)?.doubleValue ?? 12.0
+            let rawEst = (obj["est_sec"] as? NSNumber)?.doubleValue ?? 0.0
+            let estSec: Double
+            if mode == .foreground {
+                estSec = historyStore.estimateForegroundDuration(targetApp: targetApp, title: title, callerEst: rawEst)
+            } else {
+                estSec = 0.0
+            }
             let ttlSec = min(600.0, max(10.0, (obj["ttl_sec"] as? NSNumber)?.doubleValue ?? max(estSec + 25.0, 35.0)))
             let step = (obj["step"] as? NSNumber)?.intValue
             let totalSteps = (obj["total_steps"] as? NSNumber)?.intValue
@@ -4865,8 +5305,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let d = obj["detail"] as? String { existing.detail = d }
                 if let a = obj["target_app"] as? String { existing.targetApp = a }
                 if let o = obj["origin"] as? String { existing.origin = o }
-                if let m = obj["mode"] as? String, let lm = LeaseMode(rawValue: m) { existing.mode = lm }
-                if let e = (obj["est_sec"] as? NSNumber)?.doubleValue { existing.estSec = e }
+                if let m = obj["mode"] as? String, let lm = LeaseMode(rawValue: m) {
+                    let prevMode = existing.mode
+                    existing.mode = lm
+                    if lm != .foreground {
+                        existing.estSec = 0.0
+                    } else if prevMode != .foreground {
+                        let reqEst = (obj["est_sec"] as? NSNumber)?.doubleValue ?? existing.estSec
+                        existing.startedAt = now
+                        existing.estSec = historyStore.estimateForegroundDuration(targetApp: existing.targetApp, title: existing.title, callerEst: reqEst)
+                    }
+                }
+                if let e = (obj["est_sec"] as? NSNumber)?.doubleValue {
+                    existing.estSec = (existing.mode == .foreground) ? e : 0.0
+                }
                 if let ttl = (obj["ttl_sec"] as? NSNumber)?.doubleValue { existing.ttlSec = min(600.0, max(10.0, ttl)) }
                 if let s = (obj["step"] as? NSNumber)?.intValue { existing.step = s }
                 if let ts = (obj["total_steps"] as? NSNumber)?.intValue { existing.totalSteps = ts }
@@ -4950,9 +5402,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for item in list {
                 let appPart = item.targetApp.isEmpty ? "" : "[\(item.targetApp)] "
                 let timeStr: String
-                if item.estSec > 0 {
+                if item.mode == .foreground && item.estSec > 0 && item.remainingSec > 0 {
                     let rem = Int(ceil(item.remainingSec))
-                    timeStr = rem >= 0 ? L("\(rem)s left", "剩 \(rem)s") : L("+\(-rem)s over", "超时 +\(-rem)s")
+                    timeStr = L("\(rem)s left", "剩 \(rem)s")
                 } else {
                     timeStr = L("\(Int(item.elapsedSec))s", "已用 \(Int(item.elapsedSec))s")
                 }
@@ -5240,6 +5692,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if vdisplayManager.activeDisplayID == nil { _ = vdisplayManager.create() }
         guard let bounds = vdisplayManager.activeDisplayBounds() else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if name.caseInsensitiveCompare("Gemini") == .orderedSame {
+                self?.windowManager.setAppPinned(name, pinned: true)
+            }
             _ = self?.windowManager.moveWindowToVirtualDisplay(pid: pid, windowID: nil, appName: name, vdBounds: bounds)
         }
     }
@@ -5250,6 +5705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let w = cachedVDisplayWindows[idx]
         let vdb = vdisplayManager.activeDisplayBounds()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.windowManager.setAppPinned(w.appName, pinned: false, userInitiated: true)
             _ = self?.windowManager.restoreWindowFromVirtualDisplay(pid: w.pid, windowID: w.windowID, appName: w.appName, vdBounds: vdb)
         }
     }
@@ -5259,6 +5715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let vdb = vdisplayManager.activeDisplayBounds()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             for w in wins {
+                self?.windowManager.setAppPinned(w.appName, pinned: false, userInitiated: true)
                 _ = self?.windowManager.restoreWindowFromVirtualDisplay(pid: w.pid, windowID: w.windowID, appName: w.appName, vdBounds: vdb)
             }
         }
