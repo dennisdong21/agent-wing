@@ -8,7 +8,8 @@ import CoreMedia
 import CoreVideo
 import Darwin
 
-private let APP_VERSION = "1.0.2"
+private let APP_VERSION = "1.0.3"
+private let APP_UPDATE_DATE = "2026-12-23"
 private let PREVIEW_EVENT_MAGIC: Int64 = 0x41575052  // "AWPR"
 
 // MARK: - Dynamic Localization Manager (Auto / English "Agent Wing" / 简体中文 "代理之翼")
@@ -3326,6 +3327,12 @@ final class UpdateManager {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "dev"
     }
 
+    var buildDate: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "AgentWingBuildDate") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? APP_UPDATE_DATE : raw
+    }
+
     func resolveRepoRoot() -> String? {
         let fm = FileManager.default
         if let configured = Bundle.main.object(forInfoDictionaryKey: "AgentWingRepoPath") as? String,
@@ -3638,9 +3645,10 @@ final class SettingsWindowController: NSObject {
         brandLabel.textColor = .labelColor
 
         let shaTag = UpdateManager.shared.buildCommit
+        let dateTag = UpdateManager.shared.buildDate
         let verLabel = NSTextField(labelWithString: L(
-            "Virtual display & HUD for macOS · v\(APP_VERSION) (\(shaTag))",
-            "macOS 虚拟副屏与悬浮提示 · v\(APP_VERSION) (\(shaTag))"
+            "Virtual display & HUD for macOS · v\(APP_VERSION) (\(dateTag) · \(shaTag))",
+            "macOS 虚拟副屏与悬浮提示 · v\(APP_VERSION) (\(dateTag) · \(shaTag))"
         ))
         verLabel.translatesAutoresizingMaskIntoConstraints = false
         verLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
@@ -3814,8 +3822,8 @@ final class SettingsWindowController: NSObject {
         let div5 = makeDivider()
         let updSec = makeSectionTitle(L("Software Update", "软件更新"))
         let updStatus = NSTextField(labelWithString: L(
-            "Current build: v\(APP_VERSION) (\(shaTag)) · Pulls latest GitHub main & rebuilds",
-            "当前构建：v\(APP_VERSION) (\(shaTag)) · 自动拉取 GitHub 最新版并保留签名重编"
+            "Current build: v\(APP_VERSION) (\(dateTag) · \(shaTag)) · Pulls latest GitHub main & rebuilds",
+            "当前构建：v\(APP_VERSION) (\(dateTag) · \(shaTag)) · 自动拉取 GitHub 最新版并保留签名重编"
         ))
         updStatus.translatesAutoresizingMaskIntoConstraints = false
         updStatus.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
@@ -4084,8 +4092,8 @@ final class SettingsWindowController: NSObject {
             } else {
                 self.updateStatusLabel?.textColor = .systemGreen
                 self.updateStatusLabel?.stringValue = L(
-                    "Up to date (v\(APP_VERSION) · \(res.localSHA)).",
-                    "已是最新版本（v\(APP_VERSION) · \(res.localSHA)）。"
+                    "Up to date (v\(APP_VERSION) · \(UpdateManager.shared.buildDate) · \(res.localSHA)).",
+                    "已是最新版本（v\(APP_VERSION) · \(UpdateManager.shared.buildDate) · \(res.localSHA)）。"
                 )
             }
         }
@@ -4803,6 +4811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "app": appBrandName,
                 "language": LocalizationManager.shared.language.rawValue,
                 "version": APP_VERSION,
+                "update_date": UpdateManager.shared.buildDate,
                 "build_commit": UpdateManager.shared.buildCommit,
                 "port": Int(listenPort),
                 "pid": ProcessInfo.processInfo.processIdentifier,

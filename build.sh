@@ -7,8 +7,9 @@ BIN="$APP/Contents/MacOS/AgentWing"
 MACOS_MIN="${AGENT_WING_MACOS_MIN:-13.0}"
 ARCH="$(uname -m)"
 GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)"
+BUILD_DATE="$(git -C "$ROOT" log -1 --format=%cs 2>/dev/null || date +%Y-%m-%d)"
 
-echo "[Agent Wing] Building for ${ARCH}-apple-macosx${MACOS_MIN} (${GIT_SHA})..."
+echo "[Agent Wing] Building for ${ARCH}-apple-macosx${MACOS_MIN} (${GIT_SHA}, ${BUILD_DATE})..."
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 if [[ -f "$ROOT/assets/AppIcon.icns" ]]; then
@@ -23,13 +24,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>Agent Wing</string>
   <key>CFBundleDisplayName</key><string>Agent Wing</string>
   <key>CFBundleIdentifier</key><string>io.agentwing.app</string>
-  <key>CFBundleVersion</key><string>1.0.2</string>
-  <key>CFBundleShortVersionString</key><string>1.0.2</string>
+  <key>CFBundleVersion</key><string>1.0.3</string>
+  <key>CFBundleShortVersionString</key><string>1.0.3</string>
   <key>CFBundleExecutable</key><string>AgentWing</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>AgentWingBuildCommit</key><string>${GIT_SHA}</string>
+  <key>AgentWingBuildDate</key><string>${BUILD_DATE}</string>
   <key>AgentWingRepoPath</key><string>${ROOT}</string>
   <key>LSMinimumSystemVersion</key><string>${MACOS_MIN}</string>
   <key>NSHighResolutionCapable</key><true/>
